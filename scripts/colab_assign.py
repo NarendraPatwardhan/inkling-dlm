@@ -5,7 +5,7 @@
 Order: (1) a live local session NAME is reused; (2) a live orphan of the wanted accelerator (assigned server-side, no
 local session; e.g. a POST that timed out on an earlier try) is adopted; (3) a new assignment is requested with a long
 read timeout (the CLI's google-auth session defaults to 120 s, shorter than an A100 cold provision). If the POST
-times out, drops, or the front end answers 500/502/504 (it gave up on a slow provision), the same notebook hash is
+times out, drops, or the front end answers 500/502/503/504 (a ~30s 503 HTML page is a frontend deadline, not a capacity JSON error; see google-colab-cli#292), the same notebook hash is
 polled (GET /tun/m/assign returns the assignment once it exists) and the assignment list is watched for a new
 endpoint, until --poll seconds pass. Adoption writes the same SessionState
 `colab new` writes, so every later `colab exec/upload/stop -s NAME` works on it.
@@ -33,6 +33,43 @@ def ledger(event, **kw):
     with open(LEDGER, "a") as f:
         f.write(json.dumps(dict(t=datetime.datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z"),
                                 event=event, **kw)) + "\n")
+
+
+def _report_backend(err, code):
+    """Print status, elapsed time, content-type and body kind. Never print tokens or auth headers."""
+    resp = getattr(err, "response", None)
+    reason = getattr(resp, "reason", "") or ""
+    elapsed = None
+    try:
+        elapsed = round(resp.elapsed.total_seconds(), 2) if resp is not None and resp.elapsed else None
+    except Exception:
+        pass
+    ctype = ""
+    if resp is not None:
+        ctype = (resp.headers or {}).get("Content-Type", "")
+    body = getattr(err, "response_body", None)
+    if body is None and resp is not None:
+        body = getattr(resp, "text", "") or ""
+    text = body if isinstance(body, str) else ""
+    low = text.lower()
+    if "<html" in low or "<!doctype" in low:
+        kind = "html"
+    elif text.lstrip().startswith("{") or text.lstrip().startswith(")]}'"):
+        kind = "json"
+    elif not text.strip():
+        kind = "empty"
+    else:
+        kind = "text"
+    # A short redacted excerpt: strip token-like fields, keep first 160 chars of remaining text.
+    excerpt = text.replace(")]}'", "").strip()
+    for needle in ("token", "authorization", "bearer", "xsrf"):
+        if needle in excerpt.lower():
+            excerpt = f"[{kind}; redacted: contains {needle}]"
+            break
+    else:
+        excerpt = excerpt[:160].replace("\n", " ")
+    print(f"[assign] backend {code} {reason} elapsed={elapsed}s content-type={ctype!r} body={kind} {excerpt!r}",
+          flush=True)
 
 
 def with_timeout(client, read_s):
@@ -98,17 +135,18 @@ def run(state, name, gpu, high_mem, read_s, poll_s, step_s=20, sleep=time.sleep,
         return 4
     except ColabRequestError as e:
         code = get_status_code(e)
-        print(f"[assign] backend {code}: {getattr(e.response, 'reason', '')}", flush=True)
-        if code == 503:                # answered: no capacity; one look for a late assignment below
-            poll_s = 0
-        elif code in (500, 502, 504):  # the front end gave up on a slow provision: the card may still land
+        _report_backend(e, code)
+        # 500/502/503/504: the front end may give up on a slow provision (~30s 503 HTML is
+        # documented in google-colab-cli#292 and is not a capacity JSON error). Poll the
+        # same notebook hash; a card may still land. 400/412 stay refusals (rc=4).
+        if code in (500, 502, 503, 504):
             print(f"[assign] polling the assignment for up to {poll_s}s", flush=True)
             ledger("assign_timeout", session=name, accelerator=accel.value, shape=shape_name, poll_s=poll_s, code=code)
             timed_out = True
         else:
             return 4
     except TRANSIENT as e:
-        print(f"[assign] POST {type(e).__name__}: polling the assignment for up to {poll_s}s", flush=True)
+        print(f"[assign] POST {type(e).__name__}: {e}: polling the assignment for up to {poll_s}s", flush=True)
         ledger("assign_timeout", session=name, accelerator=accel.value, shape=shape_name, poll_s=poll_s)
         timed_out = True
     t_end = now() + poll_s

@@ -44,9 +44,22 @@ def exec_code(code: str, t: int = 120) -> str:
         name = f.name
     try:
         r = colab("exec", "-s", SID, "-f", name, "--timeout", str(t), timeout=t + 90, capture=True)
-        return (r.stdout or "") + (r.stderr or "")
+        out = (r.stdout or "") + (r.stderr or "")
+        if r.returncode:
+            raise RuntimeError(f"colab exec rc={r.returncode}\n{out[-2000:]}")
+        return out
     finally:
         os.unlink(name)
+
+
+def _parse_push_poll(out: str) -> dict:
+    for line in out.splitlines():
+        if line.startswith("{") and '"exit"' in line:
+            try:
+                return json.loads(line)
+            except ValueError:
+                pass
+    return {}
 
 
 def _usage(field: str) -> float | None:
@@ -139,35 +152,117 @@ def cmd_up(a):
 
 
 def cmd_push(a):
+    """Clone, install and prefetch on the VM without holding one long `colab exec`.
+
+    google-colab-cli 0.8.0 has no keep-alive daemon (removed 2026-09-25). The backend
+    reclaims CLI sessions after ~24 minutes unless there is fresh kernel activity
+    (docs/01_session_management.md, discussion #219). A single 900s exec with captured
+    output produced almost no activity and both A100s today were dropped at that mark,
+    mid-push. Setup is started with nohup and polled every 30s by a short exec, which
+    also streams /content/job/push.log.
+    """
     sha = a.commit or subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True,
                                      text=True).stdout.strip()
-    code = f'''
-import subprocess, os
-def sh(c):
-    r = subprocess.run(c, shell=True, capture_output=True, text=True)
-    print(c[:80], "->", r.returncode); print(r.stdout[-1500:], r.stderr[-1500:])
-    if r.returncode: raise SystemExit(r.returncode)
-os.makedirs({JOB!r}, exist_ok=True)
-try:                                           # a reused/adopted card may still run an earlier try's job
-    os.killpg(int(open("{JOB}/run.pid").read()), 9)
-except Exception:
-    pass
-sh("rm -rf {J} && git clone -q {REPO_URL} {J} && cd {J} && git checkout -q {sha} && git rev-parse HEAD")
-# prefetch the pinned checkpoint while the package installs (from_pretrained then reads the HF cache)
-pre = "from huggingface_hub import snapshot_download as s; s('thinkingmachines/Inkling-2-Mini', revision='b85c3cfa615fc413cc9af3379f491b963f3b586a'); print('PREFETCH DONE')"
-subprocess.Popen(["python", "-c", pre], stdout=open("{JOB}/prefetch.log", "w"), stderr=subprocess.STDOUT,
-                 stdin=subprocess.DEVNULL, start_new_session=True)
-sh("cd {J} && pip install -q -e . 2>&1 | tail -3")
-pins = subprocess.run(["python", "-c", "from inkling_dlm.constants import UNSLOTH; print(*UNSLOTH, sep=chr(10))"],
-                      cwd={J!r}, capture_output=True, text=True).stdout.split(chr(10))
-pins = [p for p in pins if p.strip()]
-r = subprocess.run(["pip", "install", "-q", "--no-deps", *pins], capture_output=True, text=True)  # keeps transformers 5.24
-print("unsloth", [p.rsplit("@", 1)[-1][:9] for p in pins], "->", r.returncode, r.stderr[-800:])
-if r.returncode: raise SystemExit(r.returncode)
-sh("python -c 'import torch, transformers, peft, triton; print(torch.__version__, transformers.__version__, peft.__version__, triton.__version__)'")
-sh("cd {J} && python -c 'import inkling_dlm.quant as q; print(q.IMPL)'")
-'''
-    print(exec_code(code, 900), flush=True)
+    # Sequential steps: do not run snapshot_download next to pip/git (contention),
+    # and never prompt on a headless git clone of the Unsloth pins.
+    bash = f"""#!/bin/bash
+set -eu
+export GIT_TERMINAL_PROMPT=0 PIP_NO_INPUT=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+JOB={JOB}
+J={J}
+SHA={sha}
+REPO={REPO_URL}
+MODEL=thinkingmachines/Inkling-2-Mini
+REV=b85c3cfa615fc413cc9af3379f491b963f3b586a
+LOG=$JOB/push.log
+mkdir -p "$JOB"
+echo $$ > "$JOB/push.pid"
+rm -f "$JOB/push.exit"
+exec >>"$LOG" 2>&1
+trap 'echo $? > "$JOB/push.exit"' EXIT
+step() {{ printf '%s %s\\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }}
+step "push start commit=$SHA"
+if [ -f "$JOB/run.pid" ]; then
+  kill -9 "-$(cat "$JOB/run.pid")" 2>/dev/null || kill -9 "$(cat "$JOB/run.pid")" 2>/dev/null || true
+fi
+step "clone"
+rm -rf "$J"
+git clone -q "$REPO" "$J"
+git -C "$J" checkout -q "$SHA"
+git -C "$J" rev-parse HEAD
+step "pip install -e ."
+python -m pip install -q -e "$J"
+step "pip install unsloth pins --no-deps (keeps transformers 5.24)"
+timeout 600 python - <<"PY"
+import subprocess, sys
+from inkling_dlm.constants import UNSLOTH
+pins = [p for p in UNSLOTH if p.strip()]
+r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", *pins])
+print("unsloth", [p.rsplit("@", 1)[-1][:9] for p in pins], "->", r.returncode)
+raise SystemExit(r.returncode)
+PY
+step "import check"
+python -c "import torch, transformers, peft, triton; print(torch.__version__, transformers.__version__, peft.__version__, triton.__version__)"
+python -c "import inkling_dlm.quant as q; print(q.IMPL)"
+step "prefetch $MODEL @$REV"
+python -c "from huggingface_hub import snapshot_download as s; s('$MODEL', revision='$REV'); print('PREFETCH DONE')"
+step "push done"
+"""
+    start = (
+        "import os, stat, subprocess\n"
+        f"job, script = {JOB!r}, {bash!r}\n"
+        "os.makedirs(job, exist_ok=True)\n"
+        "pidp = os.path.join(job, 'push.pid')\n"
+        "try:\n"
+        "    os.kill(int(open(pidp).read()), 9)\n"
+        "except Exception:\n"
+        "    pass\n"
+        "for f in ('push.exit', 'push.pid'):\n"
+        "    p = os.path.join(job, f)\n"
+        "    os.path.exists(p) and os.remove(p)\n"
+        "path = os.path.join(job, 'push.sh')\n"
+        "open(path, 'w').write(script)\n"
+        "os.chmod(path, stat.S_IRWXU)\n"
+        "log = open(os.path.join(job, 'push.log'), 'a')\n"
+        "subprocess.Popen(['nohup', 'bash', path], stdin=subprocess.DEVNULL, stdout=log,"
+        " stderr=subprocess.STDOUT, start_new_session=True)\n"
+        "print('push started')\n"
+    )
+    print(exec_code(start, 60), flush=True)
+    poll = (
+        "import json, os\n"
+        f"job = {JOB!r}\n"
+        "logp, exp, pidp = job + '/push.log', job + '/push.exit', job + '/push.pid'\n"
+        "ex = open(exp).read().strip() if os.path.exists(exp) else None\n"
+        "alive = False\n"
+        "try:\n"
+        "    os.kill(int(open(pidp).read()), 0)\n"
+        "    alive = True\n"
+        "except Exception:\n"
+        "    pass\n"
+        "n = os.path.getsize(logp) if os.path.exists(logp) else 0\n"
+        "tail = ''\n"
+        "if n:\n"
+        "    tail = '\\n'.join(open(logp, errors='replace').read().splitlines()[-40:])\n"
+        "print(json.dumps({'exit': ex, 'alive': alive, 'log_bytes': n}))\n"
+        "print('--- log ---')\n"
+        "print(tail)\n"
+    )
+    deadline, interval = time.time() + 5400, 30
+    while True:
+        time.sleep(interval)
+        out = exec_code(poll, 45)
+        print(out, flush=True)
+        st = _parse_push_poll(out)
+        ex = st.get("exit")
+        if ex == "0" or ex == 0:
+            break
+        if ex not in (None, ""):
+            raise SystemExit(f"push failed rc={ex}")
+        if time.time() >= deadline:
+            raise SystemExit("push timed out")
+        if st.get("alive") is False and ex in (None, ""):
+            raise SystemExit("push process died without an exit marker")
     if WANDB_KEY.is_file():
         colab("upload", "-s", SID, str(WANDB_KEY), "/content/wandb.key", timeout=120)
         print("W&B key uploaded file-to-file (not printed)", flush=True)
