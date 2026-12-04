@@ -13,7 +13,7 @@ from transformers import get_cosine_schedule_with_warmup
 from .checkpoint import load_state, save_state
 from .cost import projection
 from .data import batch_order, collate, data_stats, eval_batches, load_training_examples
-from .evaluate import heldout_ce, tower_states
+from .evaluate import heldout_guided, tower_states
 from .loss import block_loss
 from .tower import canvas_ce, view_for_batch
 
@@ -86,6 +86,57 @@ class NonFinite(RuntimeError):
     pass
 
 
+class Aborted(RuntimeError):
+    pass
+
+
+class Watch:
+    """Abort guards and early warnings on the update stream. Aborts (after a save): divergence (loss EMA above twice
+    its best for `patience` updates after warm-up), no progress (EMA not 1 % below the first-200-update mean by
+    update `progress_by`), compute budget spent (cu_limit). Warnings (counted in W&B under warn/*, printed): loss
+    spike (> 1.5x EMA), grad-norm spike (> 10x the recent median), slow update (> 1.5x the run's early median),
+    memory near the limit (> 95 %)."""
+
+    def __init__(self, cfg, ref=None, patience=50, progress_by=2000):
+        self.cfg, self.ref, self.patience, self.progress_by = cfg, ref, patience, progress_by
+        self.ema, self.best, self.over, self.first, self.gns, self.base = None, math.inf, 0, [], [], None
+        self.warn = dict(loss_spike=0, grad_spike=0, slow=0, memory=0)
+
+    def update(self, step, loss, gn, dt, mem, mem_limit):
+        w = []
+        if self.ema is not None and loss > 1.5 * self.ema and step > self.cfg.warmup:
+            w.append("loss_spike")
+        self.ema = loss if self.ema is None else 0.98 * self.ema + 0.02 * loss
+        if self.ref is None:
+            self.first.append(loss)
+            if len(self.first) == 200:
+                self.ref = float(np.mean(self.first))
+        if len(self.gns) >= 20 and gn > 10 * float(np.median(self.gns[-100:])):
+            w.append("grad_spike")
+        self.gns.append(gn)
+        if self.base is None and len(self.gns) == 50:
+            self.base = dt
+        if self.base and dt > 1.5 * self.base:
+            w.append("slow")
+        if mem > 0.95 * mem_limit:
+            w.append("memory")
+        for k in w:
+            self.warn[k] += 1
+            print(f"[warn] update {step}: {k} (loss {loss:.4f}, ema {self.ema:.4f}, grad {gn:.3g}, {dt:.2f} s, "
+                  f"{mem:.1f} GB)", flush=True)
+        if step > self.cfg.warmup + 200:
+            self.best = min(self.best, self.ema)
+            self.over = self.over + 1 if self.ema > 2.0 * self.best else 0
+        if self.over >= self.patience:
+            return f"divergence: loss EMA {self.ema:.4f} > 2x best {self.best:.4f} for {self.patience} updates"
+        if self.ref is not None and step >= self.progress_by and self.ema > 0.99 * self.ref:
+            return f"no progress: loss EMA {self.ema:.4f} not below 0.99 x first-200 mean {self.ref:.4f}"
+        return None
+
+    def metrics(self):
+        return {f"warn/{k}": v for k, v in self.warn.items()} | {"train/loss_ema": self.ema}
+
+
 def run_training(cfg, bundle, tracker_factory, data=None) -> dict:
     """tracker_factory(resume_id) -> Tracker. Resumes from the newest complete state in cfg.run_dir."""
     seed_all(cfg.seed)
@@ -105,13 +156,15 @@ def run_training(cfg, bundle, tracker_factory, data=None) -> dict:
     id_file = run_dir / "wandb_id"
     tracker = tracker_factory(id_file.read_text().strip() if id_file.exists() else None)
     id_file.write_text(tracker.id)
+    prev = (st or {}).get("extra", {})
+    cu0 = float(prev.get("cu_spent", 0.0))
     tracker.summary({f"data/{k}": v for k, v in stats.items()} | {"data/data_id": dinfo["data_id"],
                     "data/batches_per_epoch": len(order), "resumed_from": step})
     print(f"[train] start at update {step}/{cfg.updates}; {stats['examples']} examples, "
-          f"{len(order)} batches/epoch; W&B run {tracker.id}", flush=True)
+          f"{len(order)} batches/epoch; W&B run {tracker.id}; {cu0:.1f} CU spent before", flush=True)
     evals = eval_batches(cfg, tok, cfg.eval_batches) if cfg.eval_every else []
     if step == 0 and evals:
-        ev = heldout_ce(pm, evals, cfg, adapters=True)
+        ev = heldout_guided(pm, evals, cfg, None, adapters=True, micro=cfg.loopcd_micro)
         tracker.log({f"eval/heldout_{k}": v for k, v in ev.items()}, update=0)
     params = bundle.lora + bundle.fwd
     apply_memory_setting(cfg, bundle)
@@ -120,22 +173,37 @@ def run_training(cfg, bundle, tracker_factory, data=None) -> dict:
         torch.cuda.reset_peak_memory_stats()
     times, bad = [], 0
     last = {}
+    watch = Watch(cfg, ref=prev.get("loss_ref"))
+    t_start = time.time()
+    cu = lambda: cu0 + (time.time() - t_start) / 3600 * cfg.cu_per_hour
+
+    def save(step):
+        save_state(cfg, pm, opt, sched, step, extra={"wandb_id": tracker.id, "cu_spent": cu(), "loss_ref": watch.ref})
+
+    def abort(step, why):
+        save(step)
+        print(f"[train] ABORT at update {step}: {why}", flush=True)
+        tracker.summary({"abort": why, "abort_update": step} | watch.metrics())
+        tracker.finish(exit_code=1)
+        raise Aborted(why)
+
     while step < cfg.updates:
         t0 = time.time()
         b = collate([data[i] for i in order[step % len(order)]], step, cfg.seed, dev, cfg.block)
         out = train_step(pm, b, cfg.micro_blocks)
-        if not math.isfinite(out["loss"]):
+        gn_lora, gn_fwd = grad_norm(bundle.lora), grad_norm(bundle.fwd)
+        if not (math.isfinite(out["loss"]) and math.isfinite(gn_lora) and math.isfinite(gn_fwd)):
             bad += 1
             opt.zero_grad(set_to_none=True)
+            print(f"[train] non-finite loss/grad at update {step} ({bad} in a row); update skipped", flush=True)
             if bad >= 3:
-                tracker.summary({"abort": f"non-finite loss at update {step}"})
+                tracker.summary({"abort": f"non-finite loss or grad 3x at update {step}"})
                 tracker.finish(exit_code=1)
-                raise NonFinite(f"non-finite loss 3x at update {step}")
+                raise NonFinite(f"non-finite loss or grad 3x at update {step}")
             step += 1
             sched.step()
             continue
         bad = 0
-        gn_lora, gn_fwd = grad_norm(bundle.lora), grad_norm(bundle.fwd)
         gn = float(torch.nn.utils.clip_grad_norm_(params, cfg.clip))
         lr = sched.get_last_lr()
         opt.step()
@@ -147,21 +215,36 @@ def run_training(cfg, bundle, tracker_factory, data=None) -> dict:
         times.append(dt)
         med = float(np.median(times[-50:]))
         proj = projection(med, cfg.updates, cfg.cu_per_hour)
+        mem = peak_mem_gb(dev)
+        why = watch.update(step, out["loss"], gn, dt, mem, cfg.mem_limit_gb)
+        remaining_h = med * (cfg.updates - step) / 3600
+        spent = cu()
         last = dict(loss=out["loss"], loss_answer=out["loss_answer"], loss_pad=out["loss_pad"])
         tracker.log({"train/loss": out["loss"], "train/loss_answer": out["loss_answer"],
                      "train/loss_pad": out["loss_pad"], "train/grad_norm": gn, "train/grad_norm_lora": gn_lora,
-                     "train/grad_norm_fwd": gn_fwd, "train/lr_lora": lr[0], "train/lr_fwd": lr[1],
-                     "sys/s_per_update": dt, "sys/blocks": out["blocks"], "sys/tower_width": out["tower_width"],
-                     "sys/masked_slots": out["masked_slots"], "sys/peak_mem_gb": peak_mem_gb(dev),
-                     "sys/peak_reserved_gb": peak_reserved_gb(dev),
-                     "sys/projected_train_cu": proj["train_cu"],
-                     "sys/remaining_h": med * (cfg.updates - step) / 3600}, update=step)
+                     "train/grad_norm_fwd": gn_fwd, "train/lr": lr[0],
+                     "sys/s_per_update": dt, "sys/tower_tokens_per_s": float(b["attn"].sum()) / dt,
+                     "sys/canvas_slots_per_s": out["blocks"] * (cfg.block + 1) / dt,
+                     "sys/blocks": out["blocks"], "sys/tower_width": out["tower_width"],
+                     "sys/peak_mem_gb": mem, "sys/peak_reserved_gb": peak_reserved_gb(dev),
+                     "sys/cu_spent": spent, "sys/cu_projected_total": spent + remaining_h * cfg.cu_per_hour,
+                     "sys/projected_train_cu": proj["train_cu"], "sys/eta_h": remaining_h} | watch.metrics(),
+                    update=step)
+        if step % 50 == 0:
+            print(f"[train] update {step}/{cfg.updates} loss {out['loss']:.4f} (ema {watch.ema:.4f}) grad {gn:.3g} "
+                  f"{med:.2f} s/update peak {mem:.1f} GB cu {spent:.1f} eta {remaining_h:.1f} h", flush=True)
+        if why:
+            abort(step, why)
+        if spent >= cfg.cu_limit:
+            abort(step, f"compute budget: {spent:.1f} CU spent >= cu_limit {cfg.cu_limit}")
         stop_now = cfg.stop_after is not None and step >= cfg.stop_after
         if step % cfg.save_every == 0 or step == cfg.updates or stop_now:
-            save_state(cfg, pm, opt, sched, step, extra={"wandb_id": tracker.id})
+            save(step)
+            print(f"[train] saved state-{step:06d} to {cfg.run_dir}", flush=True)
         if evals and cfg.eval_every and step % cfg.eval_every == 0:
-            ev = heldout_ce(pm, evals, cfg, adapters=True)
+            ev = heldout_guided(pm, evals, cfg, None, adapters=True, micro=cfg.loopcd_micro)
             tracker.log({f"eval/heldout_{k}": v for k, v in ev.items()}, update=step)
+            print(f"[train] eval at {step}: ce {ev['ce']:.4f} top1 {ev['top1']:.4f}", flush=True)
         if stop_now:
             break
     tracker.summary({"final_update": step} | {f"final/{k}": v for k, v in last.items()})

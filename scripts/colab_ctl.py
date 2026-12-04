@@ -274,10 +274,15 @@ step "push done"
 
 
 def cmd_launch(a):
-    job = ["python", "-m", "inkling_dlm", a.job, "--config", a.config]
-    if a.approved:
-        job.append("--approved")
-    job += a.overrides
+    if a.job == "main":                          # train -> sanity with the Drive mirror (scripts/vm_main.sh)
+        if not a.approved:
+            raise SystemExit("launch main needs --approved (the owner's go for the main run)")
+        job = ["bash", "scripts/vm_main.sh", *a.overrides]
+    else:
+        job = ["python", "-m", "inkling_dlm", a.job, "--config", a.config]
+        if a.approved:
+            job.append("--approved")
+        job += a.overrides
     code = f'''
 import os, subprocess, shlex
 J, JOB = {J!r}, {JOB!r}
@@ -337,7 +342,7 @@ def cmd_pull(a=None):
     OUT.mkdir(parents=True, exist_ok=True)
     for remote, local in [(f"{JOB}/run.log", "run.log"), (f"{JOB}/run.exit", "run.exit")]:
         colab("download", "-s", SID, remote, str(OUT / local), timeout=180)
-    for rd in ("/content/inkling-dlm/runs/gates", "/content/drive/MyDrive/inkling-dlm/runs/main"):
+    for rd in ("/content/inkling-dlm/runs/gates", "/content/runs/main", "/content/drive/MyDrive/inkling-dlm/runs/main"):
         for f in ("gates.json", "sanity.json"):
             colab("download", "-s", SID, f"{rd}/{f}", str(OUT / f"{Path(rd).name}-{f}"), timeout=120,
                   capture=True)

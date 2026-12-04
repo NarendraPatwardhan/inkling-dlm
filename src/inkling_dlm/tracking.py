@@ -55,9 +55,11 @@ class Tracker:
         mode = cfg.wandb_mode
         if mode == "online" and not has_key:
             raise RuntimeError("W&B is mandatory: set WANDB_API_KEY or provide wandb_key_file (no key found)")
-        conf = cfg.to_dict() | git_info() | {"env": env_info()} | (extra_config or {})
+        gi = git_info()
+        conf = cfg.to_dict() | gi | {"env": env_info()} | (extra_config or {})
+        sha = (gi.get("git_commit") or "unknown")[:7]
         self.run = wandb.init(
-            entity=cfg.wandb_entity, project=cfg.wandb_project, job_type=job_type, name=f"{job_type}-{cfg.name}",
+            entity=cfg.wandb_entity, project=cfg.wandb_project, job_type=job_type, name=f"{job_type}-{cfg.name}-{sha}",
             group=cfg.name, config=conf, tags=list(cfg.tags) + [job_type] + (["tiny"] if cfg.tiny else []),
             mode=mode, id=resume_id, resume="allow" if resume_id else None,
             dir=os.environ.get("WANDB_DIR"), settings=wandb.Settings(console="off", quiet=True))
@@ -66,6 +68,8 @@ class Tracker:
         self.run.define_metric("update", hidden=True)
         for prefix in ("train/*", "eval/*", "sys/*"):
             self.run.define_metric(prefix, step_metric="update")
+        self.run.define_metric("eval/heldout_ce", step_metric="update", summary="min")
+        self.run.define_metric("eval/heldout_top1", step_metric="update", summary="max")
 
     @property
     def id(self) -> str:
