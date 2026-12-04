@@ -3,6 +3,7 @@ failure that makes the rest meaningless, logs everything to W&B and writes gates
 MICRO_BLOCKS setting and the cost projection) next to the run's checkpoints."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import time
@@ -195,14 +196,31 @@ def g_dispatch(bundle, cfg):
 
 
 # ------------------------------------------------------------------------------------------------ exactness
-@torch.no_grad()
-def g_exact(bundle, cfg, groups):
-    """Adapters off + causal canvas + clean inputs must reproduce the parent's full-sequence logits, through the
-    training path (record_past + compaction, batched canvases) and the inference path (sampler cache view)."""
-    pm, dev = bundle.pm, cfg.device
-    lm = pm.base_model.model
-    pm.eval()
-    b = collate(groups[0], 0, cfg.seed, dev, cfg.block)
+@contextlib.contextmanager
+def fp32_parent(lm):
+    """Run the parent in FP32: every BF16 parameter/buffer is upcast and the packed experts decode to FP32 (same
+    checkpoint bytes). BF16 -> FP32 -> BF16 is exact, so the model is bitwise restored on exit."""
+    moved, packed = [], []
+    for t in list(lm.parameters()) + list(lm.buffers()):
+        if quant.is_new_packed_expert_param(t):
+            packed.append((t, t.packed_dtype))
+            t.packed_dtype = torch.float32
+        elif t.dtype == torch.bfloat16:
+            moved.append(t)
+            t.data = t.data.float()
+    try:
+        yield
+    finally:
+        for t in moved:
+            t.data = t.data.to(torch.bfloat16)
+        for t, dt in packed:
+            t.packed_dtype = dt
+
+
+def _exact_metrics(pm, lm, b, dev):
+    """Adapters off + causal canvas + clean inputs vs the parent's full-sequence logits: training path (record_past
+    + compaction, batched canvases) and inference path (sampler cache view); plus the parent against itself
+    (batched padded forward vs each row alone), the floor any comparison at this precision can reach."""
     with pm.disable_adapter():
         ref = lm(input_ids=b["ids"], attention_mask=b["attn"]).logits
     keep = (b["anchors"] + S) < b["lens"][b["rows"]]
@@ -214,26 +232,58 @@ def g_exact(bundle, cfg, groups):
     clean = b["ids"][r[:, None], a[:, None] + ar]
     got = canvas_logits(pm, view, clean, adapters=False)
     want = ref[r[:, None], a[:, None] + ar[:S]]
-    agree = (got.argmax(-1) == want.argmax(-1)).float().mean().item()
-    dmax = (got - want).abs().max().item()
-    # LoRA on at initialisation (B = 0) must equal LoRA off
-    got_on = canvas_logits(pm, view, clean, adapters=True)
-    lora_on_dmax = (got_on - got).abs().max().item()
-    # inference path: tower over prompt+answer prefix of row 0, sampler view, causal canvas
+    m = dict(top1=(got.argmax(-1) == want.argmax(-1)).float().mean().item(), dlogit=(got - want).abs().max().item())
+    got_on = canvas_logits(pm, view, clean, adapters=True)             # LoRA on at initialisation (B = 0)
+    m["lora_on_dlogit"] = (got_on - got).abs().max().item()
+    del k, v, s, view, got, got_on
     r0, a0 = int(r[0]), int(a[0])
     cache = tower_fill(pm, b["ids"][r0:r0 + 1, :a0 + 1], record_past=True)   # as the sampler
     iview = view_from_inference_cache(pm, cache, a0 + 1, causal=True)
     got_inf = canvas_logits(pm, iview, b["ids"][r0:r0 + 1, a0:a0 + S + 1], adapters=False)
     want_inf = ref[r0, a0:a0 + S][None]
-    inf_agree = (got_inf.argmax(-1) == want_inf.argmax(-1)).float().mean().item()
-    inf_dmax = (got_inf - want_inf).abs().max().item()
-    lo = min(agree, inf_agree)
-    ok = (lo >= cfg.exact_top1_min and max(dmax, inf_dmax) <= cfg.exact_dlogit_max
-          and lora_on_dmax <= cfg.exact_dlogit_max)
-    return result("G-exact", ok, f"train path top-1 {agree:.4f} max|dlogit| {dmax:.3g}; inference path top-1 "
-                  f"{inf_agree:.4f} max|dlogit| {inf_dmax:.3g}; LoRA-on(B=0) vs off {lora_on_dmax:.3g}; "
-                  f"{len(idx)} canvases", top1=agree, dlogit=dmax, inf_top1=inf_agree, inf_dlogit=inf_dmax,
-                  lora_on_dlogit=lora_on_dmax)
+    m["inf_top1"] = (got_inf.argmax(-1) == want_inf.argmax(-1)).float().mean().item()
+    m["inf_dlogit"] = (got_inf - want_inf).abs().max().item()
+    del cache, iview, got_inf
+    t1, dl = [], 0.0
+    with pm.disable_adapter():
+        for row in sorted(set(r.tolist())):
+            n = int(b["lens"][row])
+            alone = lm(input_ids=b["ids"][row:row + 1, :n]).logits[0]
+            t1.append((alone.argmax(-1) == ref[row, :n].argmax(-1)).float().mean().item())
+            dl = max(dl, (alone - ref[row, :n]).abs().max().item())
+    m["self_top1"], m["self_dlogit"], m["canvases"] = min(t1), dl, len(idx)
+    return m
+
+
+@torch.no_grad()
+def g_exact(bundle, cfg, groups):
+    """The canvas must compute the parent's function. Judged in FP32, where the parent agrees with itself across
+    batch shapes to ~1e-4 logits: in BF16 the parent alone (padded batch vs single row) already differs by up to
+    ~19 logits and 8 % top-1, because one-ulp rounding differences between kernel shapes grow ~100x over the 36
+    looped layer calls, so a 0.1-logit bar there would test shapes, not the canvas. The BF16 numbers are reported
+    next to that BF16 self-agreement floor."""
+    pm, dev = bundle.pm, cfg.device
+    lm = pm.base_model.model
+    pm.eval()
+    b = collate(groups[0], 0, cfg.seed, dev, cfg.block)
+    with fp32_parent(lm):
+        f = _exact_metrics(pm, lm, b, dev)
+    if dev.startswith("cuda"):
+        torch.cuda.empty_cache()
+    h = _exact_metrics(pm, lm, b, dev) if cfg.torch_dtype == torch.bfloat16 else None
+    ok = (min(f["top1"], f["inf_top1"]) >= cfg.exact_top1_min
+          and max(f["dlogit"], f["inf_dlogit"], f["lora_on_dlogit"]) <= cfg.exact_dlogit_max)
+    detail = (f"FP32: train path top-1 {f['top1']:.4f} max|dlogit| {f['dlogit']:.3g}; inference path top-1 "
+              f"{f['inf_top1']:.4f} max|dlogit| {f['inf_dlogit']:.3g}; LoRA-on(B=0) vs off {f['lora_on_dlogit']:.3g}; "
+              f"parent vs itself top-1 {f['self_top1']:.4f} max|dlogit| {f['self_dlogit']:.3g}; {f['canvases']} canvases")
+    metrics = dict(top1=f["top1"], dlogit=f["dlogit"], inf_top1=f["inf_top1"], inf_dlogit=f["inf_dlogit"],
+                   lora_on_dlogit=f["lora_on_dlogit"], self_top1=f["self_top1"], self_dlogit=f["self_dlogit"])
+    if h:
+        detail += (f" | BF16 (info): train top-1 {h['top1']:.4f} max|dlogit| {h['dlogit']:.3g}; inference top-1 "
+                   f"{h['inf_top1']:.4f} max|dlogit| {h['inf_dlogit']:.3g}; parent vs itself top-1 "
+                   f"{h['self_top1']:.4f} max|dlogit| {h['self_dlogit']:.3g}")
+        metrics.update({f"bf16_{k}": v for k, v in h.items() if k != "canvases"})
+    return result("G-exact", ok, detail, **metrics)
 
 
 @torch.no_grad()
