@@ -62,6 +62,8 @@ class RunConfig:
     stage_dir: str = "/content/stage"
     save_every: int = 500
     keep: int = 2
+    durable_sink: str = "none"            # wandb: every state uploaded as an artifact, restored on a fresh VM
+                                          # (src/inkling_dlm/durable.py); real training refuses "none"
     eval_every: int = 1000
     eval_batches: int = 4
     stop_after: int | None = None         # stop (cleanly, after a save) at this update: pilots and resume checks
@@ -93,6 +95,7 @@ class RunConfig:
     wandb_host: str = "https://api.forge.coreweave.com"
     wandb_mode: str = "online"            # online | offline (offline only for CPU verification)
     wandb_key_file: str = "/content/wandb.key"
+    wandb_console: str = "off"            # wrap: stdout/stderr also go to the run's output.log (survives the VM)
     tags: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:

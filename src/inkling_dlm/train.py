@@ -12,6 +12,7 @@ from transformers import get_cosine_schedule_with_warmup
 
 from .checkpoint import load_state, save_state
 from .cost import projection
+from .durable import Sink, restore
 from .data import batch_order, collate, data_stats, eval_batches, load_training_examples
 from .evaluate import heldout_guided, tower_states
 from .loss import block_loss
@@ -151,11 +152,24 @@ def run_training(cfg, bundle, tracker_factory, data=None) -> dict:
     lengths = data.lengths if hasattr(data, "lengths") else np.array([len(p) + len(a) for p, a, _ in data])
     order = batch_order(lengths, cfg.seed, cfg.examples_per_update)
     opt, sched = make_optimizer(cfg, bundle)
+    if cfg.durable_sink == "none" and not cfg.tiny:
+        raise SystemExit("refusing to train: no durable sink (durable_sink=wandb); a lost VM would lose every state")
+    restore(cfg)                                             # a fresh VM: newest uploaded state -> run_dir
     st = load_state(cfg, pm, opt, sched)
     step = st["step"] if st else 0
     id_file = run_dir / "wandb_id"
-    tracker = tracker_factory(id_file.read_text().strip() if id_file.exists() else None)
+    rid = (st or {}).get("extra", {}).get("wandb_id") or (id_file.read_text().strip() if id_file.exists() else None)
+    tracker = tracker_factory(rid)
     id_file.write_text(tracker.id)
+    sink = Sink(cfg, tracker) if cfg.durable_sink == "wandb" else None
+    if sink:
+        try:
+            secs = sink.verify()
+        except Exception as e:
+            tracker.summary({"abort": f"durable sink not writable: {type(e).__name__}: {e}"})
+            tracker.finish(exit_code=1)
+            raise SystemExit(f"refusing to train: durable sink not writable ({type(e).__name__}: {e})")
+        print(f"[durable] W&B artifact sink verified (probe round trip {secs:.1f} s)", flush=True)
     prev = (st or {}).get("extra", {})
     cu0 = float(prev.get("cu_spent", 0.0))
     tracker.summary({f"data/{k}": v for k, v in stats.items()} | {"data/data_id": dinfo["data_id"],
@@ -178,15 +192,33 @@ def run_training(cfg, bundle, tracker_factory, data=None) -> dict:
     cu = lambda: cu0 + (time.time() - t_start) / 3600 * cfg.cu_per_hour
 
     def save(step):
-        save_state(cfg, pm, opt, sched, step, extra={"wandb_id": tracker.id, "cu_spent": cu(), "loss_ref": watch.ref})
+        path = save_state(cfg, pm, opt, sched, step,
+                          extra={"wandb_id": tracker.id, "cu_spent": cu(), "loss_ref": watch.ref})
+        return sink.push(path, step) if sink else None
 
     def abort(step, why):
         save(step)
         print(f"[train] ABORT at update {step}: {why}", flush=True)
         tracker.summary({"abort": why, "abort_update": step} | watch.metrics())
-        tracker.finish(exit_code=1)
+        tracker.finish(exit_code=1)                          # waits for the queued upload
+        if sink:
+            sink.prune()
         raise Aborted(why)
 
+    if sink and step == 0:                                   # a durable state before the first update: upload it,
+        t0 = time.time()                                     # wait for the commit, download it back intact
+        save(0).wait(timeout=3600)
+        up = time.time() - t0
+        try:
+            chk = sink.check(0)
+        except Exception as e:
+            tracker.summary({"abort": f"update-0 state not restorable: {type(e).__name__}: {e}"})
+            tracker.finish(exit_code=1)
+            raise SystemExit(f"refusing to train: update-0 state not restorable ({type(e).__name__}: {e})")
+        tracker.summary({"durable/state0_bytes": chk["bytes"], "durable/state0_upload_s": up,
+                         "durable/state0_download_s": chk["download_s"]})
+        print(f"[durable] update-0 state {chk['name']} uploaded ({chk['bytes'] / 1e9:.2f} GB, save+upload {up:.0f} s)"
+              f" and downloaded back intact ({chk['download_s']:.0f} s)", flush=True)
     while step < cfg.updates:
         t0 = time.time()
         b = collate([data[i] for i in order[step % len(order)]], step, cfg.seed, dev, cfg.block)
@@ -248,5 +280,7 @@ def run_training(cfg, bundle, tracker_factory, data=None) -> dict:
         if stop_now:
             break
     tracker.summary({"final_update": step} | {f"final/{k}": v for k, v in last.items()})
-    tracker.finish()
+    tracker.finish()                                         # waits for the queued upload
+    if sink:
+        sink.prune()
     return dict(step=step, **last)

@@ -62,7 +62,7 @@ class Tracker:
             entity=cfg.wandb_entity, project=cfg.wandb_project, job_type=job_type, name=f"{job_type}-{cfg.name}-{sha}",
             group=cfg.name, config=conf, tags=list(cfg.tags) + [job_type] + (["tiny"] if cfg.tiny else []),
             mode=mode, id=resume_id, resume="allow" if resume_id else None,
-            dir=os.environ.get("WANDB_DIR"), settings=wandb.Settings(console="off", quiet=True))
+            dir=os.environ.get("WANDB_DIR"), settings=wandb.Settings(console=cfg.wandb_console, quiet=True))
         if mode == "online":
             print(f"[wandb] run {self.run.id}: {self.run.url}", flush=True)
         self.run.define_metric("update", hidden=True)
