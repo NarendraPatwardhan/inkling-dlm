@@ -17,11 +17,12 @@ lora_alpha: 1024
 micro_blocks: 64
 grad_ckpt: true
 maxlen: 256
-run_dir: /content/drive/MyDrive/inkling-dlm/runs/main
+run_dir: /content/runs/main
 stage_dir: /content/stage
-cache_dir: /content/drive/MyDrive/inkling-dlm/cache
-save_every: 500
+cache_dir: /content/cache
+save_every: 250                    # 2.4 GB state, ~12 min at 2.9 s/update: a lost VM costs at most ~2 CU
 keep: 2
+durable_sink: wandb                # states leave the VM as W&B artifacts; train refuses to start unless the probe works
 eval_every: 1000
 eval_batches: 4
 gate_updates: 30
@@ -38,4 +39,5 @@ dequant_chunk_mb: null
 dequant_fallback_mb: 192
 wandb_mode: online
 wandb_key_file: /content/wandb.key
+wandb_console: wrap               # the run log survives a lost VM (output.log in W&B)
 tags: [a100, main]

@@ -150,28 +150,37 @@ or notebook cells 1–7. Gates, in order (`src/inkling_dlm/gates.py`):
 Any FAIL ends the session. Training refuses to start unless `run_dir/gates.json` says `passed` (the gate-chosen
 `grad_ckpt` / `micro_blocks` / `dequant_chunk_mb` are applied automatically).
 
-The gates-only config (`configs/a100-gates.yaml`) keeps everything on the VM disk, so no Drive mount is needed for this
-stage. For the main run, run the gates with `configs/a100.yaml` (Drive `run_dir`) so `gates.json` sits next to the
-checkpoints.
+The gates-only config (`configs/a100-gates.yaml`) keeps everything on the VM disk. `scripts/vm_main.sh` copies this
+VM's `gates.json` into the main run_dir; train refuses without passed gates, so every new VM runs the gates first.
 
 ## 4. Stage 2: training (owner approval required)
 
-* Notebook: set `TRAIN_APPROVED = True`, run all cells. Shell:
-  `python -m inkling_dlm train --config configs/a100.yaml --approved` (detached; logs to Drive).
-* Drive layout: `MyDrive/inkling-dlm/runs/main/state-NNNNNN/` (last 2, atomic `.partial` → rename), `wandb_id`,
-  `gates.json`, `train.log`; tokenised data cache in `MyDrive/inkling-dlm/cache/`.
-* Preemption or disconnect: re-run the notebook (or the train command). It resumes from the newest complete state
-  with the same data order, masks, optimizer, scheduler and RNG, and continues the same W&B run.
+* Shell: `python scripts/colab_ctl.py launch main --approved` runs `scripts/vm_main.sh` detached on the VM (train,
+  then sanity) and starts the keepalive: a heartbeat thread inside the kernel (prints every 60 s) plus
+  `scripts/keepalive.sh` on the box (one loop per session, execs serialised). Colab reclaims a runtime ~22-24 min after
+  the kernel's last activity, whatever runs under nohup; on 2026-12-04 the box froze at 22:31 with its keepalive and the
+  A100 was reclaimed at 22:53, mid-run.
+* Durable states (`durable_sink: wandb`): a state at update 0 (uploaded, committed and downloaded back before the
+  first update; train refuses otherwise), then each state (2.4 GB: trainable tensors, AdamW, scheduler, RNG) is written
+  atomically to `/content/runs/main/state-NNNNNN/` every 250 updates (~12 min) and uploaded as the W&B artifact
+  `ckpt-main` (aliases `latest`, `step-N`); older versions are deleted once a newer one is committed (W&B Free stores
+  5 GB). Before the first update, train round-trips a probe artifact and refuses to start if that fails. No Drive: its
+  mount needs a browser consent click.
+* Lost VM, preemption or disconnect: new VM -> push -> gates -> `launch main --approved`. Train pulls `ckpt-main:latest`
+  into the empty run_dir and resumes with the same data order, masks, optimizer, scheduler and RNG, continuing the
+  same W&B run (`checks/verify_resume.py`: kill -9 and restart; `checks/verify_durable.py`: disk lost, resume from
+  W&B; both bit-identical to an uninterrupted run).
+* Health: `.venv/bin/python scripts/run_health.py RUN_ID` (state, heartbeat age, update, newest uploaded state).
 * W&B panels: `train/` (loss, answer/pad terms, grad norms, lr), `eval/heldout_*` every 1,000 updates, `sys/`
-  (s/update, peak memory, blocks, projected CU, remaining hours).
-* Guards: three consecutive non-finite losses abort the run (state is on Drive).
+  (s/update, peak memory, blocks, projected CU, remaining hours); the console log is the run's `output.log`.
+* Guards: three consecutive non-finite losses abort the run (the last uploaded state survives).
 
 ## 5. Stage 3: sanity checks, then stop
 
 `python -m inkling_dlm sanity --config configs/a100.yaml` — held-out masked CE (parent vs trained) at t ∈ {.1,…,.9},
 bidirectional copy test (clue vs no clue), 8 code prompts decoded by the parent (AR) and by the diffusion sampler at
 32 and 16 steps per block, with parse rates. W&B: summary, tables, a CE-vs-t line plot and a copy-test bar chart;
-`sanity.json` on Drive. Then `runtime.unassign()` / `colab stop`, and `colab sessions` must show none.
+`sanity.json` in the run_dir. Then `runtime.unassign()` / `colab stop`, and `colab sessions` must show none.
 
 ### LoopCD sweep (part of sanity; alone: `python -m inkling_dlm loopcd --config configs/a100.yaml`)
 

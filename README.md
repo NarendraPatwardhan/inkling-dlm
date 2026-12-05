@@ -31,7 +31,8 @@ src/inkling_dlm/
   data.py           LAD selection, chat encoding, length-bucketed order, block collation
   loss.py           block loss
   train.py          training loop (W&B, resume, guards)
-  checkpoint.py     atomic Drive checkpoints (last N), full RNG/optimizer/scheduler state
+  checkpoint.py     atomic local checkpoints (last N), full RNG/optimizer/scheduler state
+  durable.py        every state uploaded as a W&B artifact, restored on a fresh VM; probe before training
   evaluate.py       held-out masked CE on fixed blocks and masks
   sampler.py        block-wise low-confidence remasking sampler (optional LoopCD guidance)
   loopcd.py         LoopCD (arXiv 2610.02185): pass-1 vs pass-3 contrast in logits or hidden space, off by default
