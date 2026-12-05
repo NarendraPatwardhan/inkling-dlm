@@ -7,6 +7,7 @@
   python scripts/colab_ctl.py status             # ALIVE/EXITED + GPU + log tail
   python scripts/colab_ctl.py wait               # poll until the job exits, pull logs/results, STOP, balance
   python scripts/colab_ctl.py stop               # stop the session now, balance
+  python scripts/colab_ctl.py keepalive          # (re)start the kernel heartbeat + box keepalive (launch does this)
   python scripts/colab_ctl.py gates              # up -> push -> launch gates -> wait (the first A100 stage)
 
 Secrets: the W&B key goes file -> file (`colab upload`), is read by the job at runtime, and is never printed or put in
@@ -39,17 +40,47 @@ def colab(*a, timeout=None, capture=False):
 
 
 def exec_code(code: str, t: int = 120) -> str:
+    """One `colab exec`, serialised with every other exec on the box (scripts/keepalive.sh takes the same lock): two
+    clients on one kernel drop each other's websocket ("Connection was lost", 22:11 and 22:21 on 2026-12-04)."""
+    import fcntl
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
         f.write(code)
         name = f.name
+    OUT.mkdir(parents=True, exist_ok=True)
+    lock = open(OUT / "exec.lock", "w")
     try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
         r = colab("exec", "-s", SID, "-f", name, "--timeout", str(t), timeout=t + 90, capture=True)
         out = (r.stdout or "") + (r.stderr or "")
         if r.returncode:
             raise RuntimeError(f"colab exec rc={r.returncode}\n{out[-2000:]}")
         return out
     finally:
+        lock.close()
         os.unlink(name)
+
+
+# Colab reclaims a runtime ~22-24 min after the kernel's last activity, whatever runs under nohup (2026-12-04: the box
+# froze at 22:31, its keepalive with it, and the A100 vanished at 22:53 mid-training). This thread lives in the
+# kernel itself and prints every 60 s, so the kernel keeps producing output with no client attached. Idempotent.
+HEARTBEAT = """
+import threading, time
+def _inkling_heartbeat():
+    while True:
+        time.sleep(60)
+        print("[heartbeat]", time.strftime("%H:%M:%S"), flush=True)
+if not any(t.name == "inkling-heartbeat" for t in threading.enumerate()):
+    threading.Thread(target=_inkling_heartbeat, name="inkling-heartbeat", daemon=True).start()
+print("heartbeat", [t.name for t in threading.enumerate() if t.name == "inkling-heartbeat"])
+"""
+
+
+def start_keepalive():
+    """Kernel heartbeat thread + the box-side loop (scripts/keepalive.sh; a second copy exits at once)."""
+    print(exec_code(HEARTBEAT, 60).strip(), flush=True)
+    subprocess.Popen(["bash", str(ROOT / "scripts" / "keepalive.sh")], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                     env=dict(os.environ, INKLING_SESSION=SID))
 
 
 def _parse_push_poll(out: str) -> dict:
@@ -274,7 +305,7 @@ step "push done"
 
 
 def cmd_launch(a):
-    if a.job == "main":                          # train -> sanity with the Drive mirror (scripts/vm_main.sh)
+    if a.job == "main":                          # train -> sanity, states uploaded to W&B (scripts/vm_main.sh)
         if not a.approved:
             raise SystemExit("launch main needs --approved (the owner's go for the main run)")
         job = ["bash", "scripts/vm_main.sh", *a.overrides]
@@ -303,6 +334,7 @@ print("launched", cmd)
 '''
     print(exec_code(code, 60), flush=True)
     ledger("launch", job=job)
+    start_keepalive()
 
 
 STATUS = r'''
@@ -401,7 +433,7 @@ def cmd_gates(a):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["up", "push", "launch", "status", "wait", "pull", "stop", "gates"])
+    ap.add_argument("cmd", choices=["up", "push", "launch", "status", "wait", "pull", "stop", "gates", "keepalive"])
     ap.add_argument("job", nargs="?", default="gates")
     ap.add_argument("overrides", nargs="*")
     ap.add_argument("--gpu", default="A100", choices=sorted(CANDIDATES))
@@ -416,7 +448,7 @@ def main():
     ap.add_argument("--keep", action="store_true", help="do not stop the session after wait")
     a = ap.parse_args()
     {"up": cmd_up, "push": cmd_push, "launch": cmd_launch, "status": cmd_status, "wait": cmd_wait, "pull": cmd_pull,
-     "stop": cmd_stop, "gates": cmd_gates}[a.cmd](a)
+     "stop": cmd_stop, "gates": cmd_gates, "keepalive": lambda a: start_keepalive()}[a.cmd](a)
 
 
 if __name__ == "__main__":
