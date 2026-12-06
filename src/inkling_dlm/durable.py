@@ -29,6 +29,13 @@ def _path(cfg, name: str) -> str:
     return f"{cfg.wandb_entity}/{cfg.wandb_project}/{name}"
 
 
+def wipe_cache():
+    """Delete W&B's local artifact cache. It keeps a full copy of every uploaded or downloaded state (87 x 2.57 GB filled
+    the 236 GB disk of the first main run at update 21750); nothing here reads it back, so it is never kept."""
+    from wandb import env
+    shutil.rmtree(env.get_cache_dir() / "artifacts", ignore_errors=True)
+
+
 def _sha(p: Path) -> str:
     h = hashlib.sha256()
     with open(p, "rb") as f:
@@ -60,7 +67,8 @@ def restore(cfg) -> int | None:
     root = Path(cfg.run_dir)
     part, final = root / f"state-{step:06d}.partial", root / f"state-{step:06d}"
     shutil.rmtree(part, ignore_errors=True)
-    art.download(root=str(part))
+    art.download(root=str(part), skip_cache=True)
+    wipe_cache()
     if _sha(part / "state.pt") != art.metadata["sha256"]:
         raise RuntimeError(f"downloaded {art.name} does not match its recorded sha256")
     part.rename(final)
@@ -71,7 +79,7 @@ def restore(cfg) -> int | None:
 class Sink:
     def __init__(self, cfg, tracker):
         self.cfg, self.tracker = cfg, tracker
-        self.last: str | None = None
+        self.last = None                                     # the previous upload; settled before the next is queued
 
     def verify(self, nbytes: int = 1 << 20) -> float:
         """Upload, commit, download back, compare and delete a probe artifact. Returns seconds; raises on failure."""
@@ -85,7 +93,7 @@ class Sink:
             art.add_file(str(p))
             self.tracker.run.log_artifact(art).wait(timeout=600)
             got = _api(self.cfg).artifact(_path(self.cfg, f"{name}:{art.version}"), type="probe")
-            back = Path(got.download(root=str(Path(d) / "back"))) / "probe.bin"
+            back = Path(got.download(root=str(Path(d) / "back"), skip_cache=True)) / "probe.bin"
             ok = back.read_bytes() == p.read_bytes()
             got.delete(delete_aliases=True)
         if not ok:
@@ -94,14 +102,19 @@ class Sink:
 
     def push(self, state_dir: Path, step: int):
         """Queue the upload of a complete state (async) and delete versions older than the newest committed one.
-        Returns the artifact (`.wait()` blocks until it is committed)."""
+        Returns the artifact (`.wait()` blocks until it is committed). The previous upload is settled first and the
+        artifact cache wiped, so the disk never holds more than the current upload's cache copy."""
         import wandb
+        if self.last is not None:
+            self.last.wait(timeout=3600)
+        wipe_cache()
         f = Path(state_dir) / "state.pt"
         art = wandb.Artifact(_collection(self.cfg), type="checkpoint",
                              metadata={"step": step, "sha256": _sha(f), "bytes": f.stat().st_size,
                                        "wandb_id": self.tracker.id})
-        art.add_file(str(f), policy="immutable")          # no staging copy; save_state never rewrites a state
+        art.add_file(str(f), policy="immutable", skip_cache=True)   # no staging or cache copy
         art = self.tracker.run.log_artifact(art, aliases=["latest", f"step-{step}"])
+        self.last = art
         self.prune()
         return art
 
@@ -113,9 +126,10 @@ class Sink:
             raise RuntimeError(f"latest uploaded state is update {got.metadata['step']}, expected {step}")
         Path(self.cfg.stage_dir).mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=self.cfg.stage_dir) as d:
-            f = Path(got.download(root=d)) / "state.pt"
+            f = Path(got.download(root=d, skip_cache=True)) / "state.pt"
             if _sha(f) != got.metadata["sha256"]:
                 raise RuntimeError(f"{got.name} downloaded with a different sha256")
+        wipe_cache()
         return {"name": got.name, "bytes": got.metadata["bytes"], "download_s": time.time() - t0}
 
     def prune(self):

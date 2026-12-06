@@ -12,7 +12,7 @@ from transformers import get_cosine_schedule_with_warmup
 
 from .checkpoint import load_state, save_state
 from .cost import projection
-from .durable import Sink, restore
+from .durable import Sink, restore, wipe_cache
 from .data import batch_order, collate, data_stats, eval_batches, load_training_examples
 from .evaluate import heldout_guided, tower_states
 from .loss import block_loss
@@ -283,4 +283,5 @@ def run_training(cfg, bundle, tracker_factory, data=None) -> dict:
     tracker.finish()                                         # waits for the queued upload
     if sink:
         sink.prune()
+        wipe_cache()
     return dict(step=step, **last)

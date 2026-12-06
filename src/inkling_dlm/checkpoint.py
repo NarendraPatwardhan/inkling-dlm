@@ -19,7 +19,21 @@ def completed_states(run_dir) -> list[Path]:
     return sorted(p for p in root.glob("state-*") if p.is_dir() and not p.name.endswith(".partial"))
 
 
+MIN_FREE_GB = 10
+
+
+def check_free(*dirs, need_gb: float = MIN_FREE_GB):
+    """Refuse to save (loudly, before anything is written) when a target disk has under `need_gb` free."""
+    for d in dirs:
+        Path(d).mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(d).free / 1e9
+        if free < need_gb:
+            raise OSError(f"refusing to save: {free:.1f} GB free under {d}, need {need_gb} GB "
+                          f"(last durable state stays the newest complete one)")
+
+
 def save_state(cfg, pm, opt, sched, step: int, extra: dict | None = None) -> Path:
+    check_free(cfg.stage_dir, cfg.run_dir)
     stage = Path(cfg.stage_dir) / f"state-{step:06d}"
     shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir(parents=True, exist_ok=True)
