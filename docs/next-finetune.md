@@ -283,7 +283,7 @@ The prior design doc already warns never to sample with a block larger than 32 [
 
 ### 2.8 Problem P8: bookkeeping (confidence: high)
 
-- **The Watch state is not checkpointed** [repo `train.py`, `checkpoint.py`]. Only `loss_ref`, `cu_spent` and `wandb_id` go into `extra`. The loss EMA, best-EMA, divergence counter, warning counters, the gradient-norm median window and the slow-update baseline all reset on resume. This was confirmed in the log: warning counts restart after the resume at 21,500 (232 against 1,255 before). After a resume, the divergence guard compares against a fresh EMA and fresh best, so it can neither see slow drift across a resume nor fire within its first 50 updates.
+- **The Watch state was not checkpointed** (implemented 2026-12-07: `extra["watch"]`; the text below describes `step-21500` and `step-25000`) [repo `train.py`, `checkpoint.py`]. Only `loss_ref`, `cu_spent` and `wandb_id` go into `extra`. The loss EMA, best-EMA, divergence counter, warning counters, the gradient-norm median window and the slow-update baseline all reset on resume. This was confirmed in the log: warning counts restart after the resume at 21,500 (232 against 1,255 before). After a resume, the divergence guard compares against a fresh EMA and fresh best, so it can neither see slow drift across a resume nor fire within its first 50 updates.
 - **The sanity run crashed** (`dw912drr`, state "crashed", runtime 1,835 s) after logging its tables [W&B].
 - The default sanity includes a LoopCD sweep that dominates its runtime [repo `sanity.py`].
 
@@ -610,13 +610,13 @@ All of these must be **canvas-only**, active only when adapters are on, so the t
 
 | File | Change |
 |---|---|
-| `train.py` | **Checkpoint the Watch.** Persist `ema, best, over, first, gns[-100:], base, warn` in `extra` and restore on resume. Add a `fresh_schedule` flag: new AdamW state, warmup 200, cosine to a 10% floor rather than 0, so the run can be continued. Add parameter groups: LoRA 1e-5; `proj_fwd` 1e-4; new zero-init parameters 1e-4. Log every loss term, min-t per update, frontier count, and pre-clip gradient norm. |
+| `train.py` | ~~Checkpoint the Watch~~ (done 2026-12-07). Add a `fresh_schedule` flag: new AdamW state, warmup 200, cosine to a 10% floor rather than 0, so the run can be continued. Add parameter groups: LoRA 1e-5; `proj_fwd` 1e-4; new zero-init parameters 1e-4. Log every loss term, min-t per update, frontier count, and pre-clip gradient norm. |
 | `data.py` | **New corruption sampler.** t ~ U[0.05, 1], no forced slot (resample empty blocks). Canvas modes: iid 40% / position-dependent (Efficient-DLM, β = 0.217 for λ = 0.1) 35% / semi-AR suffix (random split i ~ U{0..31}) 25%. Emit frontier indices for every canvas. Mix parent-generated rows (§6.3). |
 | `tower.py` | Keep `last_hidden_state` at answer positions from `tower_fill`. Add `teacher_topk(lm, h, k=64)`: `lm_head` + `logit_softcap`, top-64 log-probs plus tail mass, under `no_grad`. |
 | `loss.py` | **Composite loss** (§6.2). Per-token normalisation across the batch. Weight w(t) = min(1/t, 1/t_min). |
 | `patches.py` | Canvas-only `MASK` embedding delta (2,304 parameters, zero-init). Optional k-LoRA and adaLN gates behind flags. |
 | `evaluate.py`, `sanity.py` | Eval suite (§6.4). Replace the copy test with the right-context gain test. LoopCD sweep off by default. |
-| deps | Install `causal_conv1d`. The log shows the slow reference fallback. Measure the speed-up in the first pilot. |
+| deps | `causal_conv1d` is installed best-effort and its use is logged (done 2026-12-07). Measure the speed-up in the first pilot. |
 
 ### 6.2 Composite loss for stage 1, with initial weights
 

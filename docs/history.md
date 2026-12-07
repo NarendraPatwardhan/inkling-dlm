@@ -85,7 +85,7 @@ The independent sanity pass agrees: parent-as-denoiser overall CE 11.45 versus 1
 
 Throughput, from W&B: median 2.89 s/update, mean 3.34 s; 23.2 h total; blocks per update median 34, mean 42.1; peak memory 31.7 GB; **215.7 CU** for the 25,000 updates. Late training loss is noisy (window mean 0.98 at 24k; per-update p10/median/p90 of 0.58/0.94/1.36). The cosine learning rate falls below about \(2 \times 10^{-6}\) near the plateau after roughly 17,000 updates; the artifacts do not separate a decayed step size from a model-capacity limit. The gradient norm was above the 0.5 clip on 99.996% of updates, so training ran as normalised gradient descent throughout.
 
-The resumed segment's log also reports `causal_conv1d_fn` falling back to a reference PyTorch implementation. Installing `causal_conv1d` is a free speed-up of unmeasured size; it is not a training-rule change and has not been applied yet.
+The run's logs report `causal_conv1d_fn` falling back to a reference PyTorch implementation, so the main run used the reference path. The package is now installed best-effort by `colab_ctl.py push` and the notebook, and every job logs which path is active (`src/inkling_dlm/conv.py`); the speed-up is not measured.
 
 ## Incidents and fixes
 
@@ -95,7 +95,7 @@ The resumed segment's log also reports `causal_conv1d_fn` falling back to a refe
 
 **Kept snapshot.** After the resume, the loss EMA looked much higher than the pre-interruption EMA of 0.93, because the Watch state is not stored in the checkpoint (loss EMA, warning counters, gradient-norm window and related monitors reset). The owner asked that the last snapshot not be deleted. `outputs/keep/step-21500/state.pt` is hard-linked and protected from prune.
 
-**Watch state and sanity crash.** Only `loss_ref`, `cu_spent` and `wandb_id` are saved in `extra`. After the resume at 21,500 the warning counters restart (232 loss spikes and 15 gradient spikes in the last 3,500 updates, against 1,255 and 107 before). The sanity run `dw912drr` reached W&B state `crashed` after 1,835 s, having already logged its tables. Checkpointing the Watch, and a more robust sanity job, are proposed in [next-finetune.md](next-finetune.md) and have not been implemented yet.
+**Watch state and sanity crash.** Until the code change below, only `loss_ref`, `cu_spent` and `wandb_id` were saved in `extra`. After the resume at 21,500 the warning counters restart (232 loss spikes and 15 gradient spikes in the last 3,500 updates, against 1,255 and 107 before). The sanity run `dw912drr` reached W&B state `crashed` after 1,835 s, having already logged its tables. Cause, from `outputs/colab/finish.log`: `colab_ctl.py wait` raised `TimeoutExpired` on a status poll at 02:11:57, and its `finally` stopped the session, killing the sanity process, by its timing during the LoopCD sweep (no `loopcd/*` was logged, `sanity.json` is written last, and the tracker was never finished). No traceback from the sanity process itself was captured, so this is inferred from that log, the W&B keys and the timing. Fixed on 2026-12-07: `wait` retries failed polls and stops only a finished job, `sanity.json` is written before the sweep, and a failed sanity job marks its W&B run failed. The Watch state is now saved in `extra["watch"]` and restored on resume; the two kept states predate it and resume with fresh guards.
 
 ## Evaluation findings
 
@@ -106,7 +106,7 @@ The step-25,000 model is a good diffusion base and is not yet a faithful diffusi
 - **A biased, heavy-tailed loss.** The \(1/t\) weight together with the forced masked slot puts about 10% of the expected loss weight on the 3% of blocks with \(t < 1/32\). Logged spikes after the resume run up to 5.2× the EMA.
 - **Later blocks are under-trained.** Only 10.1% of training blocks have block index \(\ge 4\) (answer tokens past 128); 0.4% have index \(\ge 6\). Nothing in the training set is longer than 256 tokens.
 - **The copy test does not measure right-context use.** An earlier claim that the model barely uses right context is withdrawn (next section).
-- **Bookkeeping.** The Watch state is not checkpointed, as above.
+- **Bookkeeping.** The Watch state was not checkpointed (now it is, as above).
 
 ## Retracted claim
 
@@ -129,7 +129,7 @@ The bidirectional copy test used in sanity (clue versus no clue) cannot measure 
 
 Fine-tune further from `step-25000`, with the composite objective and evals in [next-finetune.md](next-finetune.md): distillation from the frozen tower at frontier positions, a less biased masking estimator, mixed masking patterns, and, later, sequence-level distillation from the parent's own answers. Zero-init extra residuals are discussed there; zero init is the right start, but a DenseNet-style path is not the first architectural change to make.
 
-No training or GPU eval starts without the owner's go. The code changes proposed for the next stage (persist the Watch, new masking, teacher logits, combined loss, new evals, `causal_conv1d`) have not been applied in this repository yet. The out-of-domain notebook `notebooks/keep.ipynb` is likewise waiting on approval, at a cap of 8 CU on a uniquely named session.
+No training or GPU eval starts without the owner's go. Applied on 2026-12-07 so the code matches how the run was done: `RunConfig` defaults equal `configs/a100.yaml`, the gates config uses the same 235 CU cap, the Watch state is checkpointed, the `causal_conv1d` path is installed best-effort and logged, `colab_ctl.py wait`/`pull` and the sanity job are hardened, and `notebooks/keep.ipynb` uses 8.88 CU/h. The changes proposed for the next stage (new masking, teacher logits, combined loss, new evals) are not applied in this repository yet. The out-of-domain notebook `notebooks/keep.ipynb` is likewise waiting on approval, at a cap of 8 CU on a uniquely named session.
 
 ## Sources and limits
 

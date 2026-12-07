@@ -37,7 +37,7 @@ src/inkling_dlm/
   tower.py          frozen tower fill, state compaction, canvas forward (softcapped logits)
   data.py           LAD selection, chat encoding, length-bucketed order, block collation
   loss.py           block loss
-  train.py          training loop (W&B, resume, guards)
+  train.py          training loop (W&B, resume, guards; the guards' state is checkpointed)
   checkpoint.py     atomic local checkpoints (last N), full RNG/optimizer/scheduler state
   durable.py        every state uploaded as a W&B artifact, restored on a fresh VM; probe before training
   evaluate.py       held-out masked CE on fixed blocks and masks
@@ -46,10 +46,11 @@ src/inkling_dlm/
   gates.py          pre-training gates (load, dispatch, exactness, read-only, gradients, checkpointing, speed/cost)
   sanity.py         post-training checks (held-out CE, copy test, code samples, LoopCD sweep) with W&B tables/plots
   tracking.py       W&B wrapper (config + git commit, key from env/file, never printed)
+  conv.py           reports whether the short convolutions run on causal_conv1d's kernels or the PyTorch reference
   cli.py            python -m inkling_dlm {gates,train,sanity,loopcd,pipeline,data-stats}
 checks/             CPU verification suite (verify_*.py) on a tiny random Inkling
 notebooks/          inkling_dlm_a100.ipynb: gates, then (approved) training, then sanity; keep.ipynb: long out-of-domain prompts (not yet run)
-scripts/            colab_ctl.py: detached GPU jobs on Colab from a shell
+scripts/            colab_ctl.py: detached GPU jobs on Colab from a shell; build_notebook.py, vm_main.sh, keepalive.sh
 docs/RUNBOOK.md     A100 runbook
 docs/history.md     intent and work so far, through the finished 25,000-update run
 docs/next-finetune.md  audit of step-25000 and the plan for the next fine-tune

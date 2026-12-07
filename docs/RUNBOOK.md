@@ -151,11 +151,13 @@ or notebook cells 1–7. Gates, in order (`src/inkling_dlm/gates.py`):
 | G-readonly | tower states bit-identical after canvas forwards; repeat forward identical |
 | G-grad | every LoRA-B and forward-bias bank gets a finite gradient; LoRA-A too once B ≠ 0; nothing frozen gets one |
 | G-ckpt | gradients with checkpointing on equal those with it off (rel. diff < 1e-2): the read-only cache survives replay; Unsloth's message-residual recompute runs with checkpointing and only then |
-| G-mem/speed | probes every `gate_settings` entry (worst-memory update + 4 timed), keeps the fastest that fits; then the worst update + `gate_updates` training-ordered updates incl. clip + AdamW step in that setting: peak < min(36 GB, 92 % of the card) allocated and < 95 % reserved, projected training ≤ **200 CU** (the gates config's `cu_limit`; the finished main run cost 215.7 CU and `configs/a100.yaml` uses `cu_limit` 235); reports s/update, tower tokens/s, canvas slots/s, peak allocated/reserved, and records the setting |
+| G-mem/speed | probes every `gate_settings` entry (worst-memory update + 4 timed), keeps the fastest that fits; then the worst update + `gate_updates` training-ordered updates incl. clip + AdamW step in that setting: peak < min(36 GB, 92 % of the card) allocated and < 95 % reserved, projected training ≤ **235 CU** (`cu_limit`: the same in `configs/a100.yaml`, `configs/a100-gates.yaml` and the `RunConfig` default; the finished main run cost 215.7 CU); reports s/update, tower tokens/s, canvas slots/s, peak allocated/reserved, and records the setting |
 
 Any FAIL ends the session. Training refuses to start unless `run_dir/gates.json` says `passed` (the gate-chosen
 `grad_ckpt` / `micro_blocks` / `dequant_chunk_mb` are applied automatically).
 
+The `RunConfig` defaults are the main run's values (W&B durable sink, `/content/runs/main`, `save_every` 250,
+`cu_limit` 235, `micro_blocks` 64, `grad_ckpt`, the four-step gate ladder); `configs/cpu-tiny.yaml` pins its own.
 The gates-only config (`configs/a100-gates.yaml`) keeps everything on the VM disk. `scripts/vm_main.sh` copies this
 VM's `gates.json` into the main run_dir; train refuses without passed gates, so every new VM runs the gates first.
 
@@ -179,7 +181,13 @@ VM's `gates.json` into the main run_dir; train refuses without passed gates, so 
 * Health: `.venv/bin/python scripts/run_health.py RUN_ID` (state, heartbeat age, update, newest uploaded state).
 * W&B panels: `train/` (loss, answer/pad terms, grad norms, lr), `eval/heldout_*` every 1,000 updates, `sys/`
   (s/update, peak memory, blocks, projected CU, remaining hours); the console log is the run's `output.log`.
-* Guards: three consecutive non-finite losses abort the run (the last uploaded state survives).
+* Guards: three consecutive non-finite losses abort the run (the last uploaded state survives). The monitor's own state
+  (loss EMA, best, divergence counter, warning counters, grad-norm window, slow-update baseline) is saved in each state's
+  `extra["watch"]` and restored on resume ("guards restored from the state" in the log); states saved before this
+  (`step-21500`, `step-25000`) have no such key and resume with fresh guards.
+* Short convolutions: the log's first `[conv]` line and the W&B config (`env.conv`) say whether `causal_conv1d`'s kernels
+  or transformers' PyTorch reference run. The main run used the reference (the package was not installed). `push` and
+  the notebook now install the package best-effort (15 min cap, never fatal); whether that is faster is not measured.
 
 ## 5. Stage 3: sanity checks, then stop
 
@@ -188,7 +196,14 @@ bidirectional copy test (clue vs no clue), 8 code prompts decoded by the parent 
 32 and 16 steps per block, with parse rates. The copy test does **not** measure right-context use; an earlier claim
 that the model barely uses right context is withdrawn (see [next-finetune.md](next-finetune.md) §2.6 and
 [history.md](history.md)). W&B: summary, tables, a CE-vs-t line plot and a copy-test bar chart; `sanity.json` in the
-run_dir. Then `runtime.unassign()` / `colab stop`, and `colab sessions` must show none.
+run_dir (written before the LoopCD sweep and rewritten after it, so a cut-off sweep keeps the rest). Then
+`runtime.unassign()` / `colab stop`, and `colab sessions` must show none.
+
+`colab_ctl.py wait` stops the session only when the job is confirmed over or the wait deadline passed; failed status
+polls are retried, and after 10 in a row it exits and leaves the session running (`colab_ctl.py stop` ends it). That
+last case is what ended the first run's sanity pass: one slow poll raised, the old `finally` stopped the VM (apparently mid-sweep),
+and W&B marked `dw912drr` crashed. `pull` fetches `run.log`, `sanity.log`, the exit files and the run_dir JSONs from
+`/content/inkling-dlm/runs/gates` and `/content/runs/main`.
 
 ### LoopCD sweep (part of sanity; alone: `python -m inkling_dlm loopcd --config configs/a100.yaml`)
 
