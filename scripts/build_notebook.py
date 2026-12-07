@@ -19,8 +19,8 @@ One flow:
 1. **Stage 1 — GPU gates** (≈ 15–25 min, a few CU): load (experts kept packed NVFP4/MXFP8), dispatch (Unsloth's
    packed-expert decode == transformers' dequantisation, bitwise; packed grouped GEMM vs the eager loop), LoRA-off
    logit equivalence, read-only cache, gradient flow, gradients through the cache under checkpointing, memory and
-   speed with the **projected compute-unit cost**. Any failure — including a projection above 200 CU (the gates
-   config's `cu_limit`) — stops here. The completed main run cost 215.7 CU; `configs/a100.yaml` uses `cu_limit` 235.
+   speed with the **projected compute-unit cost**. Any failure — including a projection above 235 CU (`cu_limit`,
+   the same in `configs/a100.yaml` and `configs/a100-gates.yaml`) — stops here. The completed main run cost 215.7 CU.
 2. **Stage 2 — training** (25,000 updates in `configs/a100.yaml`). Runs **only** when `TRAIN_APPROVED = True`.
    Detached; a full resumable state is saved every 250 updates and uploaded as a W&B artifact (`durable_sink:
    wandb`). There is no Google Drive mount (its consent click is not available on a detached VM). On a fresh VM,
@@ -58,6 +58,10 @@ if not os.path.exists(J):
 import sys; sys.path.insert(0, f"{J}/src")
 from inkling_dlm.constants import UNSLOTH
 !pip install -q --no-deps {" ".join(f'"{p}"' for p in UNSLOTH)}
+# Optional fused short-convolution kernels (wheel or build, 15 min cap); without them transformers uses its PyTorch
+# reference. Either way the path in use is printed here and logged to W&B.
+!pip install -q packaging ninja && timeout 900 pip install -q --no-build-isolation --no-deps "causal-conv1d>=1.5" || echo "causal-conv1d unavailable: PyTorch reference path"
+!python -c "from inkling_dlm.conv import log_conv_path; log_conv_path()"
 !python -c "import torch, transformers, peft, triton; print(torch.__version__, transformers.__version__, peft.__version__, triton.__version__)"
 """),
     code("""# Run directory on the VM (states are also uploaded to W&B; no Drive mount)
