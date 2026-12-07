@@ -1,0 +1,5 @@
+# Pilot (e), optional: main + B2 complementary masks on 50 % of canvases.
+base: b2.yaml
+name: ft-e
+run_dir: /content/runs/ft-e
+comp_frac: 0.5

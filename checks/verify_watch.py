@@ -12,6 +12,7 @@ import torch
 from inkling_dlm.train import Watch
 
 ROOT = Path(__file__).resolve().parents[1]
+# step-21500 (outputs/keep) was deleted on 2026-12-07 at the owner's request; whichever of these exist are read.
 STATES = [ROOT / "outputs" / "ckpts" / "step-25000" / "state.pt", ROOT / "outputs" / "keep" / "step-21500" / "state.pt"]
 
 
@@ -46,10 +47,10 @@ def check_a_state_without_it_leaves_the_monitor_fresh():
     assert w.ref == 1.5 and w.ema is None and w.best == float("inf") and w.warn == dict(loss_spike=0, grad_spike=0, slow=0, memory=0)
 
 
-@pytest.mark.skipif(not all(p.exists() for p in STATES), reason="the real checkpoints are not on this machine")
+@pytest.mark.skipif(not any(p.exists() for p in STATES), reason="no real checkpoint is on this machine")
 def check_real_states_load_without_the_keys():
     """Read only (memory-mapped, no tensor is touched): the layout the resume path indexes."""
-    for p in STATES:
+    for p in [p for p in STATES if p.exists()]:
         before = p.stat()
         st = torch.load(p, map_location="cpu", mmap=True, weights_only=False)
         assert set(st) == {"trainable", "opt", "sched", "step", "rng", "config", "extra"}, p

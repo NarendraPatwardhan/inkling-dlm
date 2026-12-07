@@ -1,0 +1,9 @@
+# Pilot (b1), estimator only: B1 (t ~ U[0.05, 1], empty canvases dropped, global per-token normalisation,
+# w = min(1/t, 1/t_min)) on iid canvases + the canvas-only MASK embedding.
+base: base.yaml
+name: ft-b1
+run_dir: /content/runs/ft-b1
+objective: composite
+t_min: 0.05
+mask_mix: [1.0, 0.0, 0.0]
+mask_embed: true

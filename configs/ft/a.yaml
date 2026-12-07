@@ -1,0 +1,5 @@
+# Pilot (a), control: the first run's loss and canvases, fresh LR (tests P4).
+base: base.yaml
+name: ft-a
+run_dir: /content/runs/ft-a
+objective: byod

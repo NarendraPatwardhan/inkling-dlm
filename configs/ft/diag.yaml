@@ -1,0 +1,16 @@
+# Diagnostic session (~5.5 CU, §6.5 item 1): parent-generation pilot (<= 3 CU), lite baseline of step-25000,
+# C3 tau sweep. cu_limit bounds the session (the tau sweep stops when it is spent).
+base: base.yaml
+name: diag
+run_dir: /content/runs/diag
+lite_groups: 16
+gen_batch: 16                            # LAD half at 16, OOD half at 32 (16 again on OOM)
+gen_max_new: 512
+gen_cu: 3.0
+gen_lad_prompts: 512
+gen_ood_prompts: 512
+gen_rows: 50000
+gen_go_cu: 40
+tau_grid: [0.5, 0.7, 0.8, 0.9, 0.95]
+tau_nfe: [16, 8]
+cu_limit: 6.0

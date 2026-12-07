@@ -1,0 +1,6 @@
+# Main stage 1 (§6.5 item 5): layered over the winning arm's file, e.g. --config configs/ft/b2.yaml --config configs/ft/main.yaml
+name: ft-main
+run_dir: /content/runs/ft-main
+updates: 10000
+lite_every: 500
+cu_limit: 130                            # G7: main cap

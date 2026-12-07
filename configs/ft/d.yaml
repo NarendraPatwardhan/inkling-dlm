@@ -1,0 +1,5 @@
+# Pilot (d): main + k_proj LoRA at r = 64 (zero-init B, alpha = r; the doc's range is 64-128).
+base: b2.yaml
+name: ft-d
+run_dir: /content/runs/ft-d
+lora_k_r: 64

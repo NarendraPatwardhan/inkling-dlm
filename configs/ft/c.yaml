@@ -1,0 +1,5 @@
+# Pilot (c): main + A2 causal-prefix KD on the other masked answer slots (lambda_P = 0.2).
+base: b2.yaml
+name: ft-c
+run_dir: /content/runs/ft-c
+kd_prefix: 0.2

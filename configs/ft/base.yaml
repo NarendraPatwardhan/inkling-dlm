@@ -1,0 +1,23 @@
+# Round 2 (docs/next-finetune.md §6): shared by every arm and stage. Hardware, model and W&B come from ../a100.yaml.
+# Each arm sets its own name (W&B group and durable collection ckpt-<name>; never "main", which holds step-25000).
+base: ../a100.yaml
+name: ft
+tags: [a100, ft]
+init_from: /content/init/step-25000      # trainable tensors only; fresh AdamW and schedule (§6.1)
+init_artifact: ckpt-main:step-25000      # fetched (sha256-checked) when init_from is absent
+updates: 1000                            # pilots: 1,000 updates each (§6.5 item 4)
+warmup: 200
+lr: 1.0e-5
+lr_fwd: 1.0e-4
+lr_new: 1.0e-4                           # new zero-init tensors (MASK delta, k_proj LoRA), §5.1 Adam corollary
+fresh_schedule: true
+lr_floor: 0.1                            # cosine to 10 % of peak, not to 0
+progress_by: 1500                        # G2
+save_every: 250
+eval_every: 0                            # the first run's held-out eval is replaced by lite evals
+lite_every: 500                          # V1-V3 + guards G3-G5
+lite_groups: 8
+guard_ref: /content/runs/diag/diag.json  # step-25000's lite baseline
+kd_grad_every: 50                        # A1's own gradient norm (first micro-batch) every 50 updates
+oversample_long: 2                       # F1: rows with >= 4 answer blocks twice (§6.3 item 2)
+cu_limit: 12                             # G7: pilot cap

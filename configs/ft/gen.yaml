@@ -1,0 +1,10 @@
+# A3 dataset (go only): 50k LAD-selection prompts answered by the parent, max 512 new tokens, resumable shards.
+base: base.yaml
+name: gen
+run_dir: /content/runs/gen
+parent_data: /content/runs/gen/data
+maxlen: 512
+gen_rows: 50000
+gen_max_new: 512
+gen_batch: 16
+cu_limit: 40                             # the go threshold doubles as the cap

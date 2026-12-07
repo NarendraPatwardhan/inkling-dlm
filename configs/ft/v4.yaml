@@ -1,0 +1,6 @@
+# Full V4 (§6.4): 48 prompts x NFE 32/16/8 against batched parent references (computed once, cached in refs.json).
+base: base.yaml
+name: v4
+run_dir: /content/runs/v4
+sample_max_blocks: 8
+gen_batch: 16
