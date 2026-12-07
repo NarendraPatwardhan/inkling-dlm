@@ -137,6 +137,21 @@ class Watch:
     def metrics(self):
         return {f"warn/{k}": v for k, v in self.warn.items()} | {"train/loss_ema": self.ema}
 
+    def state_dict(self) -> dict:
+        """Everything the guards and warnings depend on, for the checkpoint's `extra` (the gradient-norm window keeps
+        its last 100 entries: the median reads no more, and `base` is already fixed once 50 have been seen)."""
+        f = lambda v: None if v is None else float(v)       # plain floats, not numpy scalars
+        return {"ema": f(self.ema), "best": float(self.best), "over": int(self.over),
+                "first": [float(v) for v in self.first], "gns": [float(v) for v in self.gns[-100:]],
+                "base": f(self.base), "warn": dict(self.warn), "ref": f(self.ref)}
+
+    def load_state_dict(self, d: dict) -> None:
+        """Restore a state_dict. States written before it existed carry none (callers skip this call): the guards then
+        start fresh, as they did for the first 25,000-update run."""
+        self.ema, self.best, self.over = d["ema"], d["best"], d["over"]
+        self.first, self.gns, self.base, self.ref = list(d["first"]), list(d["gns"]), d["base"], d["ref"]
+        self.warn = {k: d["warn"].get(k, 0) for k in self.warn}
+
 
 def run_training(cfg, bundle, tracker_factory, data=None) -> dict:
     """tracker_factory(resume_id) -> Tracker. Resumes from the newest complete state in cfg.run_dir."""
@@ -188,12 +203,17 @@ def run_training(cfg, bundle, tracker_factory, data=None) -> dict:
     times, bad = [], 0
     last = {}
     watch = Watch(cfg, ref=prev.get("loss_ref"))
+    if prev.get("watch"):                                    # absent in states saved before it was checkpointed
+        watch.load_state_dict(prev["watch"])
+        print(f"[train] guards restored from the state: loss EMA {watch.ema:.4f}, best {watch.best:.4f}, "
+              f"warnings {watch.warn}", flush=True)
     t_start = time.time()
     cu = lambda: cu0 + (time.time() - t_start) / 3600 * cfg.cu_per_hour
 
     def save(step):
         path = save_state(cfg, pm, opt, sched, step,
-                          extra={"wandb_id": tracker.id, "cu_spent": cu(), "loss_ref": watch.ref})
+                          extra={"wandb_id": tracker.id, "cu_spent": cu(), "loss_ref": watch.ref,
+                                 "watch": watch.state_dict()})
         return sink.push(path, step) if sink else None
 
     def abort(step, why):

@@ -14,7 +14,7 @@ stage_dir: /content/stage
 cache_dir: /content/inkling-dlm/cache
 gate_updates: 20
 cu_per_hour: 8.88
-cu_limit: 200
+cu_limit: 235                      # same cap as the main run (it cost 215.7 CU); the gates fail above it
 mem_limit_gb: 36
 # Memory/speed ladder (gates.choose_setting): every [grad_ckpt, micro_blocks] is probed on the worst-memory update
 # (16 rows with the most blocks) plus probe_updates timed updates; the fastest that fits mem_limit_gb (allocated) and

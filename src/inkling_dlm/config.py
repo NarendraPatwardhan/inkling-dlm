@@ -39,7 +39,7 @@ class RunConfig:
     data_repo: str = K.DATA_REPO
     data_revision: str = K.DATA_REVISION
     data_local_dir: str | None = None     # directory holding data/{split}-*.parquet (skips the Hub download)
-    cache_dir: str | None = None          # tokenised-data cache (defaults to run_dir/cache)
+    cache_dir: str | None = "/content/cache"   # tokenised-data cache (None: run_dir/cache)
     maxlen: int = 256
     block: int = K.S
     max_examples: int | None = None       # cap the selection (verification only)
@@ -54,15 +54,15 @@ class RunConfig:
     seed: int = 42
     lora_r: int = 1024
     lora_alpha: int = 1024
-    micro_blocks: int = 16                # canvases per forward/backward (an update's canvases run in ceil(Bc/micro))
-    grad_ckpt: bool = False               # layer checkpointing (+ Unsloth's message-residual recompute)
+    micro_blocks: int = 64                # canvases per forward/backward (an update's canvases run in ceil(Bc/micro))
+    grad_ckpt: bool = True                # layer checkpointing (+ Unsloth's message-residual recompute)
     dequant_chunk_mb: int | None = None   # bound on one packed expert stack's BF16 decode (None: whole stack)
     # bookkeeping
-    run_dir: str = "/content/drive/MyDrive/inkling-dlm/runs/main"
+    run_dir: str = "/content/runs/main"
     stage_dir: str = "/content/stage"
-    save_every: int = 500
+    save_every: int = 250
     keep: int = 2
-    durable_sink: str = "none"            # wandb: every state uploaded as an artifact, restored on a fresh VM
+    durable_sink: str = "wandb"           # wandb: every state uploaded as an artifact, restored on a fresh VM
                                           # (src/inkling_dlm/durable.py); real training refuses "none"
     eval_every: int = 1000
     eval_batches: int = 4
@@ -70,11 +70,11 @@ class RunConfig:
     # gates and cost
     gate_updates: int = 30
     probe_updates: int = 4                # timed updates per candidate setting (after the peak-memory update)
-    gate_settings: list = field(default_factory=lambda: [[True, 64], [True, 32], [False, 16]])  # [grad_ckpt, micro]
+    gate_settings: list = field(default_factory=lambda: [[True, 128], [True, 64], [True, 32], [False, 16]])  # [ckpt, micro]
     dequant_fallback_mb: int | None = 192  # if no setting fits: the ladder again with the decode bounded to this
     cu_per_hour: float = 8.88
-    cu_limit: float = 200.0
-    mem_limit_gb: float = 38.0            # also capped at 92% of the device by the speed gate
+    cu_limit: float = 235.0               # the finished main run cost 215.7 CU
+    mem_limit_gb: float = 36.0            # also capped at 92% of the device by the speed gate
     exact_top1_min: float = 0.995
     exact_dlogit_max: float = 0.1
     ckpt_grad_rel_max: float = 1e-2
@@ -95,8 +95,8 @@ class RunConfig:
     wandb_host: str = "https://api.forge.coreweave.com"
     wandb_mode: str = "online"            # online | offline (offline only for CPU verification)
     wandb_key_file: str = "/content/wandb.key"
-    wandb_console: str = "off"            # wrap: stdout/stderr also go to the run's output.log (survives the VM)
-    tags: list[str] = field(default_factory=list)
+    wandb_console: str = "wrap"           # wrap: stdout/stderr also go to the run's output.log (survives the VM)
+    tags: list[str] = field(default_factory=lambda: ["a100", "main"])
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)

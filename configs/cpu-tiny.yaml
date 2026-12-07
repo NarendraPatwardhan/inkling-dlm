@@ -10,6 +10,10 @@ warmup: 2
 lora_r: 8
 lora_alpha: 8
 micro_blocks: 8
+grad_ckpt: false
+durable_sink: none            # the run defaults are the real run's: pin the CPU verification to its own
+mem_limit_gb: 38.0
+wandb_console: "off"
 save_every: 2
 keep: 2
 eval_every: 6
