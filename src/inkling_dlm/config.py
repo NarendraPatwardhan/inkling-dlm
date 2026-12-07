@@ -140,6 +140,10 @@ class RunConfig:
     wandb_key_file: str = "/content/wandb.key"
     wandb_console: str = "wrap"           # wrap: stdout/stderr also go to the run's output.log (survives the VM)
     tags: list[str] = field(default_factory=lambda: ["a100", "main"])
+    # Never deleted or overwritten by any code path (checkpoint.guard): these are added to the built-in list
+    # (checkpoint.PROTECTED), which cannot be removed from here. Relative paths are relative to the repository root.
+    protected_paths: list = field(default_factory=lambda: ["outputs/ckpts/step-25000"])
+    protected_artifacts: list = field(default_factory=lambda: ["ckpt-main:step-25000"])   # collection:alias
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)

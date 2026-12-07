@@ -9,6 +9,59 @@ from pathlib import Path
 import numpy as np
 import torch
 
+ROOT = Path(__file__).resolve().parents[2]
+PROTECTED = ("outputs/ckpts/step-25000",)               # the fine-tuning start: built in, whatever a config says
+PROTECTED_ARTIFACTS = ("ckpt-main:step-25000",)         # W&B collection:alias, likewise
+
+
+class Protected(RuntimeError):
+    """A deletion or overwrite of the protected step-25000 state (local or W&B) was refused."""
+
+
+def protected_paths(cfg=None) -> list[Path]:
+    out = []
+    for p in list(PROTECTED) + list(getattr(cfg, "protected_paths", None) or []):
+        p = Path(p)
+        out.append((p if p.is_absolute() else ROOT / p).resolve())
+    return out
+
+
+def guard(*paths, cfg=None):
+    """Raise Protected if any path is, is inside, or contains (so removing it would remove) a protected path.
+    Symlinks are resolved first. Every deletion, rename-over and overwrite in the package goes through this."""
+    for path in paths:
+        p = Path(path).resolve()
+        for q in protected_paths(cfg):
+            if p == q or q in p.parents or p in q.parents:
+                raise Protected(f"refusing to touch {path}: it is, contains or lies inside the protected state {q}")
+
+
+def rmtree(path, cfg=None, ignore_errors: bool = True):
+    guard(path, cfg=cfg)
+    shutil.rmtree(path, ignore_errors=ignore_errors)
+
+
+def rename(src, dst, cfg=None):
+    guard(src, dst, cfg=cfg)
+    Path(src).rename(dst)
+
+
+def artifact_protected(art, cfg=None) -> bool:
+    """True for a W&B artifact version carrying a protected collection:alias (or step metadata of it)."""
+    coll = str(getattr(art, "name", "")).split(":")[0]
+    aliases = set(getattr(art, "aliases", None) or [])
+    step = (getattr(art, "metadata", None) or {}).get("step")
+    if step is not None:
+        aliases.add(f"step-{step}")
+    specs = list(PROTECTED_ARTIFACTS) + list(getattr(cfg, "protected_artifacts", None) or [])
+    return any(s.split(":")[0] == coll and s.split(":")[1] in aliases for s in specs)
+
+
+def delete_artifact(art, cfg=None):
+    if artifact_protected(art, cfg):
+        raise Protected(f"refusing to delete W&B artifact {art.name} (aliases {sorted(art.aliases)}): protected")
+    art.delete(delete_aliases=True)
+
 
 def trainable_state(pm) -> dict:
     return {n: p.detach().cpu().clone() for n, p in pm.named_parameters() if p.requires_grad}
@@ -33,9 +86,10 @@ def check_free(*dirs, need_gb: float = MIN_FREE_GB):
 
 
 def save_state(cfg, pm, opt, sched, step: int, extra: dict | None = None) -> Path:
+    guard(cfg.stage_dir, cfg.run_dir, cfg=cfg)
     check_free(cfg.stage_dir, cfg.run_dir)
     stage = Path(cfg.stage_dir) / f"state-{step:06d}"
-    shutil.rmtree(stage, ignore_errors=True)
+    rmtree(stage, cfg)
     stage.mkdir(parents=True, exist_ok=True)
     rng = dict(python=random.getstate(), numpy=np.random.get_state(), torch=torch.get_rng_state(),
                cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None)
@@ -44,16 +98,16 @@ def save_state(cfg, pm, opt, sched, step: int, extra: dict | None = None) -> Pat
     root = Path(cfg.run_dir)
     root.mkdir(parents=True, exist_ok=True)
     part = root / f"state-{step:06d}.partial"
-    shutil.rmtree(part, ignore_errors=True)
+    rmtree(part, cfg)
     shutil.copytree(stage, part)
     final = root / f"state-{step:06d}"
-    shutil.rmtree(final, ignore_errors=True)
-    part.rename(final)                                       # complete only after the rename
-    shutil.rmtree(stage, ignore_errors=True)
+    rmtree(final, cfg)
+    rename(part, final, cfg)                                       # complete only after the rename
+    rmtree(stage, cfg)
     for old in completed_states(root)[:-cfg.keep]:
-        shutil.rmtree(old, ignore_errors=True)
+        rmtree(old, cfg)
     for stale in root.glob("state-*.partial"):
-        shutil.rmtree(stale, ignore_errors=True)
+        rmtree(stale, cfg)
     return final
 
 

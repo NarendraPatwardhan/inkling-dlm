@@ -23,7 +23,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .checkpoint import load_state, load_weights, save_state
+from .checkpoint import guard, load_state, load_weights, save_state
 from .cost import projection
 from .data import batch_order, collate, data_stats, load_training_examples
 from .durable import Sink, fetch_init, restore, wipe_cache
@@ -277,6 +277,7 @@ def run_finetune(cfg, bundle, tracker_factory, data=None) -> dict:
     cfg.init_from (trainable tensors only)."""
     if cfg.name == "main" or (cfg.init_artifact or "").split(":")[0] == f"ckpt-{cfg.name}":
         raise SystemExit(f"refusing to fine-tune as {cfg.name!r}: its durable collection would prune the starting state")
+    guard(cfg.run_dir, cfg.stage_dir, cfg=cfg)               # a fine-tune writes only to its own dirs, never into step-25000
     seed_all(cfg.seed)
     pm, tok, dev = bundle.pm, bundle.tok, cfg.device
     run_dir = Path(cfg.run_dir)

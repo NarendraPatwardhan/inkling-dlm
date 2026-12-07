@@ -14,6 +14,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from .checkpoint import Protected, delete_artifact, guard, rename, rmtree
+
 
 def _api(cfg):
     import wandb
@@ -65,13 +67,14 @@ def restore(cfg) -> int | None:
         raise
     step = int(art.metadata["step"])
     root = Path(cfg.run_dir)
+    guard(root, cfg=cfg)
     part, final = root / f"state-{step:06d}.partial", root / f"state-{step:06d}"
-    shutil.rmtree(part, ignore_errors=True)
+    rmtree(part, cfg)
     art.download(root=str(part), skip_cache=True)
     wipe_cache()
     if _sha(part / "state.pt") != art.metadata["sha256"]:
         raise RuntimeError(f"downloaded {art.name} does not match its recorded sha256")
-    part.rename(final)
+    rename(part, final, cfg)
     print(f"[durable] restored {art.name} (update {step}) into {final}", flush=True)
     return step
 
@@ -95,7 +98,7 @@ class Sink:
             got = _api(self.cfg).artifact(_path(self.cfg, f"{name}:{art.version}"), type="probe")
             back = Path(got.download(root=str(Path(d) / "back"), skip_cache=True)) / "probe.bin"
             ok = back.read_bytes() == p.read_bytes()
-            got.delete(delete_aliases=True)
+            delete_artifact(got, self.cfg)
         if not ok:
             raise RuntimeError("durable sink probe came back different")
         return time.time() - t0
@@ -133,7 +136,9 @@ class Sink:
         return {"name": got.name, "bytes": got.metadata["bytes"], "download_s": time.time() - t0}
 
     def prune(self):
-        """Delete every committed version except the one aliased latest (best effort: a failure only costs storage)."""
+        """Keep only the newest committed version of this run's own collection (the one aliased latest) and delete the
+        rest (best effort: a failure only costs storage). A protected version (ckpt-main:step-25000) is never deleted,
+        and another run's collection is never touched."""
         try:
             arts = list(_api(self.cfg).artifacts("checkpoint", _path(self.cfg, _collection(self.cfg))))
         except Exception as e:
@@ -143,7 +148,9 @@ class Sink:
         for a in arts:
             if "latest" not in a.aliases:
                 try:
-                    a.delete(delete_aliases=True)
+                    delete_artifact(a, self.cfg)
+                except Protected:
+                    print(f"[durable] kept protected {a.name}", flush=True)
                 except Exception as e:
                     print(f"[durable] could not delete {a.name}: {type(e).__name__}", flush=True)
 
@@ -151,18 +158,19 @@ class Sink:
 def fetch(cfg, name: str, dest, check_sha: bool = True) -> Path:
     """Download artifact `name` (e.g. "ckpt-main:step-25000") into dest; checkpoint artifacts are verified against
     their recorded sha256. Returns dest. Used for the round-2 starting state and for result/data artifacts."""
+    dest = Path(dest)
+    guard(dest, cfg=cfg)
     from .tracking import load_wandb_key
     load_wandb_key(cfg)
     art = _api(cfg).artifact(_path(cfg, name))
-    dest = Path(dest)
     part = dest.with_name(dest.name + ".partial")
-    shutil.rmtree(part, ignore_errors=True)
+    rmtree(part, cfg)
     art.download(root=str(part), skip_cache=True)
     wipe_cache()
     if check_sha and "sha256" in (art.metadata or {}) and _sha(part / "state.pt") != art.metadata["sha256"]:
         raise RuntimeError(f"downloaded {art.name} does not match its recorded sha256")
-    shutil.rmtree(dest, ignore_errors=True)
-    part.rename(dest)
+    rmtree(dest, cfg)
+    rename(part, dest, cfg)
     print(f"[durable] fetched {art.name} into {dest}", flush=True)
     return dest
 
@@ -194,6 +202,7 @@ def ensure(cfg, path, name: str) -> bool:
     """Make `path` exist on a fresh VM: when absent, download artifact `name` (a stage result uploaded by an earlier
     session) and move its files that are missing locally into path's directory. Returns whether `path` exists."""
     path = Path(path)
+    guard(path, cfg=cfg)
     if path.exists():
         return True
     if cfg.wandb_mode != "online":
@@ -206,6 +215,6 @@ def ensure(cfg, path, name: str) -> bool:
         return False
     for f in tmp.iterdir():
         if not (path.parent / f.name).exists():
-            f.rename(path.parent / f.name)
-    shutil.rmtree(tmp, ignore_errors=True)
+            rename(f, path.parent / f.name, cfg)
+    rmtree(tmp, cfg)
     return path.exists()
