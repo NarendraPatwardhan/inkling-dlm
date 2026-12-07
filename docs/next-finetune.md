@@ -23,12 +23,12 @@ It is **not** yet a faithful diffusion version of its parent, and the main reaso
 - **The objective has a variance bug.** The 1/t weight combined with the "at least one masked slot" rule puts about 10% of the expected loss weight on the 3% of blocks with t < 1/32, with per-block weights up to 31× [infer from `data.py` and `loss.py`]. Logged loss spikes run up to 5.2× the EMA [W&B].
 - **Later blocks are barely trained.** Only 10.1% of training blocks have block index ≥4 (answer tokens past 128), and 0.4% have index ≥6 [repo + data].
 
-The recommended continuation:
-1. Take the parent's next-token distribution, which the frozen tower already computes, as an **exact** distillation target on "frontier" slots. This is a precise statement, proved in §3.
-2. Add a weaker, biased version of that target on all masked slots as a pilot arm.
-3. Replace the 1/t weighting with an unbiased, clipped-t estimator, plus position-dependent and semi-autoregressive masking.
-4. Move few-step consistency or certainty losses to a second stage.
-5. Change the data target towards the parent (parent-regenerated answers) once a throughput pilot shows that this is affordable.
+The recommended continuation (revised after the 2026-12-07 code & plan review; see §6.9 for full reasoning):
+1. **Front-load a cheap diagnostic session (~5–6 CU):** run the lite baseline (V1 per-block CE, V2 frontier KL, V3 right-context gain), a **batched parent-generation throughput pilot**, and a **sampler confidence-threshold sweep** on `step-25000` *before* spending CU on unbatched V4 references or LAD-only pilots.
+2. **Promote parent-regenerated data (A3, SeqKD/SDFT) to the top of the decision tree** (50% parent + 50% LAD, `maxlen` 512) if the batched pilot shows 50k rows cost $\le 40$ CU. A3 fixes both P1 (style/length) and P7 (blocks $\ge 4$, contexts $> 256$) unbiasedly; frontier KD on LAD data alone cannot.
+3. Take the parent's next-token distribution from the frozen tower as an **exact** distillation target on answer-region "frontier" slots (A1, proved in §3; pad slots excluded because the tower stops at `p + a`), with stabilized weighting so it neither dominates nor fights B1.
+4. Replace the $1/t$ + forced-slot weighting with **B1** (clipped $t \in [0.05, 1]$, drop empty blocks rather than resampling, global per-token normalisation across micro-batches, and $w = 1$ on non-iid masks), paired with position-dependent and semi-AR masking (D1).
+5. Test **sampler-side dynamic confidence-thresholded committing / remasking** (0 training CU) for P2 before moving to Stage 2 certainty forcing (C1).
 
 Zero-init residual paths are the right way to add parameters without moving the starting point. But a depth-wise "DenseNet" residual does not add the sequence-axis (bidirectional) mixing the user wants, and the parent already has learned depth-wise dense residuals. They are an ablation, not the next run.
 
@@ -109,7 +109,7 @@ Without the forced slot, the bracketed sum is the standard MDLM/MD4 ELBO integra
 
 ### 1.6 The sampler
 
-Generation is block-wise. Each block gets K forward passes (32 or 16) and commits the most confident masked slots each step. There is no remasking. EOS and end-of-message are only allowed at the leftmost masked slot. A finished block is committed to the tower with adapters off [repo `sampler.py`].
+Generation is block-wise. Each block gets K forward passes (32 or 16) and commits a fixed `k = per_step(block, K)` most confident masked slots each step regardless of confidence. Despite the module docstring ("low-confidence remasking"), there is no remasking and no confidence threshold. EOS and end-of-message are only allowed at the leftmost masked slot. A finished block is committed to the tower with adapters off [repo `sampler.py` L38–58].
 
 ### 1.7 Exact size of what was added
 
@@ -334,6 +334,8 @@ The tower already computes this distribution. It runs the parent, with adapters 
 1. Slot 0 of a fully masked block (t = 1) is a frontier slot. Distillation there directly sets the *opening* of every block, which is where the LAD template is chosen (P1).
 2. The sampler's own regime is close to frontier canvases. With EOS restricted to the leftmost masked slot and low-confidence commits that drift left to right, many decoding states look like "clean prefix, masked suffix".
 3. **For any other V the causal teacher is biased.** If some j > i is visible, p⋆ conditions on x_j and the teacher ignores it. If some j < i is masked, the teacher conditions on the true x_j, which the student cannot see, so the teacher is a privileged, over-sharp target. Applying the causal-prefix KL on iid-masked canvases, as OPDLM's Eq. 6 does [paper], therefore pushes the student towards *ignoring visible right context*.
+4. **Prefix contamination on LAD (why A1 alone cannot fix P1).** Proposition 3.2 is exact *given the prefix* $(x_{\le n}, x_{<i})$. On LAD data, every prefix beyond `(block 0, slot 0)` already contains LAD's template and terse code-only style, so $p_{\text{AR}}(\cdot \mid x_{\le n+i})$ mostly continues in LAD's style. The *only* slot with an uncontaminated prompt-only prefix is `(block 0, slot 0)` on a fully masked canvas — which under 25% semi-AR ($i \sim \mathcal U\{0..31\}$) and 40% iid ($t^{32}$) occurs on only ~1–2% of block-0 canvases, while B1 actively trains LAD's one-hot boilerplate on the other ~98%. A1 is therefore strongest when paired with parent-generated data (A3), where prefixes are on-distribution for the parent; if staying on LAD, block 0 should explicitly over-sample fully-masked ($i = 0$) canvases.
+5. **Pad-slot boundary [repo `data.py` L187–195].** `tower_fill` runs on `ids = p + a`, which stops at `[END_MSG_ID, EOS_ID]`. Trailing EOS pad slots in the final block (`region == 1`, 36% of blocks) sit at `PAD_ID` with `attn == 0` and have **no tower hidden state**. A1 and A2 must exclude `region == 1` slots.
 
 CrossDLM's critique of causal-prefix supervision is this bias. Its fix estimates the conditional marginal with an embedding-gradient linearisation and importance sampling (K = 4), at 4.1% training overhead (87.15 h against 90.73 h), beating OPDLM on all 12 benchmarks at 4B (e.g. GSM8K 85.8 → 92.5) [paper]. It requires an input-gradient backward through the teacher.
 
@@ -380,8 +382,9 @@ where 𝓕(V) is the set of frontier slots: those with every slot to the left cl
 - **Making frontiers frequent:** a fraction ρ of canvases is built as "clean prefix of random length i, masked suffix". These are semi-autoregressive canvases, as used by dParallel's semi-AR forward masking and BD3-style training. ρ must stay modest, because Efficient-DLM shows pure right-to-left masking collapses (38.21 against 60.27) [paper].
 - **Evidence:** the target's exactness is proved here. No paper reports this exact restriction. OPDLM, GKD and Hinton supply the KD machinery [paper].
 - **Risks:**
-  - It supervises only about one slot per suffix canvas. At ρ = 0.25 and 42 blocks per update that is ≈ 10 slots per update, weak on its own.
-  - It ties block openings to the parent's style, which is intended here.
+  - It supervises only about one slot per suffix canvas (≈10 slots per update at ρ = 0.25 and 42 blocks). Dividing by $N_{\mathcal F}$ with $\lambda_F = 1.0$ does *not* make it weak: it gives each frontier slot ~30–60× the gradient weight of a regular masked slot, which increases variance and can dominate the update (see §6.2 for stabilized weighting).
+  - On LAD data, prefixes past `(block 0, slot 0)` are already LAD-styled (Corollary 4), so A1 alone cannot fix P1 or P7; it needs A3 (or explicit over-sampling of fully-masked block-0 canvases if A3 is no-go).
+  - Pad slots (`region == 1`) have no tower hidden states (Corollary 5) and must be excluded.
 
 **A2. Causal-prefix token distillation on all masked slots ("Off-Policy KD").**
 
@@ -489,7 +492,9 @@ The negative evidence matters for us: in the context-tower paper, **SDTT did not
 - **Cost:** a teacher forward per step pair, about +25% canvas or more.
 - **Verdict:** **stage 2.** Try C1 and block-16 adaptation before C2.
 
-**C3. Sampler-side remedies (no loss).** CoDiLA addresses the same "syntactic inconsistencies" from independent marginals by delegating local decoding to a small auxiliary AR model [paper]. Here the parent itself is an AR model, but it is slow at batch 1. Remasking and NFE schedules are further options. All of these are cheap to test at eval time. Keep them separate from training changes so the effects are attributable.
+**C3. Sampler-side remedies (no loss, 0 training CU).**
+- **Dynamic confidence-thresholded committing & remasking (test immediately on `step-25000`).** In `sampler.py` L38–58, despite the docstring ("low-confidence remasking"), the sampler never remasks and forces a fixed `k = per_step(block, steps_per_block)` commits per step (2 tokens/step at NFE 16) regardless of confidence. Forcing two commits when the second slot is uncertain or adjacent to the first directly drives the `def def pop`, `from from`, and `s[::::-1]` errors in P2. Testing dynamic thresholded commits (commit all masked slots with confidence > τ, else top-1) or simple remasking at eval time costs 0 training CU and should be evaluated *before* Stage 2 certainty forcing (C1).
+- CoDiLA addresses the same "syntactic inconsistencies" from independent marginals by delegating local decoding to a small auxiliary AR model [paper]. Here the parent itself is an AR model, but it is slow at batch 1. Keep sampler changes separate from training changes so effects remain attributable.
 
 ### 4.4 State-distribution shift (E4)
 
@@ -522,11 +527,12 @@ Our sampler already confines EOS/END to the leftmost masked slot, and the early 
 
 | Rank | Loss / change | Fixes | Stage | Initial weight | Extra cost [infer] |
 |---|---|---|---|---|---|
-| 1 | A1 frontier KD (exact), from tower logits | E1 at block openings and decoding paths | 1 | λ_F = 1.0 per frontier slot (replaces data CE there) | +1–3% |
-| 2 | B1 unbiased clipped-t estimator, capped 1/t, per-token normalisation | P6 bias and variance | 1 | — | 0 |
-| 3 | D1 position-dependent + semi-AR canvases (mixed with iid) | E4; supplies frontiers | 1 | mix 40% iid / 35% D1 / 25% semi-AR | 0 |
-| 4 | A3 parent-regenerated answers (SeqKD/SDFT) mixed with LAD | E1 everywhere, unbiased; length and coverage | 1 (if pilot passes) → 2 | 50% of rows | generation pilot ≤ 3 CU, then data-dependent |
-| 5 | C1 certainty forcing | E3 (few-step) | 2 | β = 0.5 → 2 | ≈0 |
+| 1 | **A3 parent-regenerated answers (SeqKD/SDFT) mixed with LAD** | E1 everywhere, unbiased; length and coverage (P1 + P7) | **1 (gated by ≤ 3 CU batched pilot run first)** | 50% of rows, `maxlen` 512 | generation pilot ≤ 3 CU; go if 50k rows ≤ 40 CU |
+| 2 | **B1 unbiased clipped-t estimator**, drop empty blocks, global per-token normalisation, $w = 1$ on non-iid masks | P6 bias and variance | 1 | — | 0 |
+| 3 | **A1 frontier KD (exact)**, answer-only (`region == 0`), from tower logits | E1 at block openings and decoding paths; regulariser on A3 | 1 | $\lambda_F = 0.2$ (or $N_{\text{tok}}$-normalised; see §6.2) | +1–3% |
+| 4 | **D1 position-dependent + semi-AR canvases** (mixed with iid) | E4; supplies frontiers | 1 | mix 40% iid / 35% D1 / 25% semi-AR | 0 |
+| 5 | **C3 sampler confidence-thresholded committing / remasking** | E3 (few-step duplications/deletions) | **0 / eval (before Stage 2)** | τ sweep on `step-25000` | 0 training CU |
+| 6 | **C1 certainty forcing** | E3 (few-step) | 2 | β = 0.5 → 2 | ≈0 |
 
 - **Pilot arms:** A2 (λ_P = 0.2) and B2 complementary masking.
 - **Stage 3:** A4 on-policy, A5 CrossDLM, and C2 consistency.
@@ -584,8 +590,8 @@ All counts are exact design arithmetic; none is a measurement. They use Inkling'
 
 | Option | Params | Sequence-axis effect | Evidence | Recommendation |
 |---|---:|---|---|---|
-| **Canvas-only `MASK` embedding** (a separate 2304-d vector, zero-init delta on embed[147742], used only for canvas slots) | 2,304 | none (input) | §1.8: the adapter's top direction reads `MASK`; the current token id 147742 is shared with real text, so a prompt containing "MASK" is ambiguous | **yes, main arm** (cheap; separates "masked" from the word "MASK") |
-| **LoRA on k_proj**, r = 256 (in 2304, out 1024) | 20,447,232 (24 × 256 × 3,328) | **yes**: keys of right-hand canvas tokens become addressable; today the keys are frozen, and only q, v and the `proj_fwd` bias adapt | open question in the prior doc | **ablation arm** |
+| **Canvas-only `MASK` embedding** (a separate 2304-d vector, zero-init delta on embed[147742], used only for canvas slots) | 2,304 | none (input) | §1.8: the adapter's top direction reads `MASK`; the current token id 147742 is shared with real text, so a prompt containing "MASK" is ambiguous. **Implementation note:** gate the delta on the boolean `masked` tensor (not `canvas_ids == MASK_ID`), and track a boolean mask in `sampler.py` L47 instead of `x[0, 1:] == MASK_ID`, so a literal `"MASK"` token is never conflated with a masked slot. | **yes, main arm** (cheap; separates "masked" from the word "MASK") |
+| **LoRA on k_proj**, r = 64–128 (5.1M–10.2M params; r = 256 is 20.4M) | 5.1M–10.2M (r = 64–128) | **yes**: keys of right-hand canvas tokens become addressable; today the keys are frozen, and only q, v and the `proj_fwd` bias adapt | open question in the prior doc; given stable rank ≈ 1.4 on q/v, r = 64–128 is plenty | **ablation arm** |
 | LoRA on o_proj, r = 256 (in 3072, out 2304) | 33,030,144 (24 × 256 × 5,376) | none directly | — | later |
 | Zero-init deltas on block-residual and loop-message queries (canvas only) | 237,312 | none (depth) | §5.2 | later ablation; this is the faithful "dense residual" variant |
 | Narendra's dense residual: low-rank zero-init skip per layer from an aggregate of earlier states, U_l V_l (d → r → d), r = 64 | 7,077,888 (24 × 64 × 4,608) | none (depth) | §5.3 | **not now**; revisit only if per-block CE plateaus with the target fixed |
@@ -610,28 +616,30 @@ All of these must be **canvas-only**, active only when adapters are on, so the t
 
 | File | Change |
 |---|---|
-| `train.py` | ~~Checkpoint the Watch~~ (done 2026-12-07). Add a `fresh_schedule` flag: new AdamW state, warmup 200, cosine to a 10% floor rather than 0, so the run can be continued. Add parameter groups: LoRA 1e-5; `proj_fwd` 1e-4; new zero-init parameters 1e-4. Log every loss term, min-t per update, frontier count, and pre-clip gradient norm. |
-| `data.py` | **New corruption sampler.** t ~ U[0.05, 1], no forced slot (resample empty blocks). Canvas modes: iid 40% / position-dependent (Efficient-DLM, β = 0.217 for λ = 0.1) 35% / semi-AR suffix (random split i ~ U{0..31}) 25%. Emit frontier indices for every canvas. Mix parent-generated rows (§6.3). |
-| `tower.py` | Keep `last_hidden_state` at answer positions from `tower_fill`. Add `teacher_topk(lm, h, k=64)`: `lm_head` + `logit_softcap`, top-64 log-probs plus tail mass, under `no_grad`. |
-| `loss.py` | **Composite loss** (§6.2). Per-token normalisation across the batch. Weight w(t) = min(1/t, 1/t_min). |
-| `patches.py` | Canvas-only `MASK` embedding delta (2,304 parameters, zero-init). Optional k-LoRA and adaLN gates behind flags. |
-| `evaluate.py`, `sanity.py` | Eval suite (§6.4). Replace the copy test with the right-context gain test. LoopCD sweep off by default. |
+| `train.py` | ~~Checkpoint the Watch~~ (done 2026-12-07). Add a `fresh_schedule` flag: new AdamW state, warmup 200, cosine to a 10% floor rather than 0, so the run can be continued. Add parameter groups: LoRA 1e-5; `proj_fwd` 1e-4; new zero-init parameters 1e-4. **Precompute global batch denominators** (`N_tok_total`, `N_F_total`) before the micro-batch loop (`train.py` L58–66 currently weights micro-batches by `len(idx)/Bc`, which breaks per-token and per-frontier normalisation; guard `N_F_total == 0`). Log every loss term, min-t per update, frontier count, and pre-clip gradient norm. |
+| `data.py` | **New corruption sampler.** $t \sim \mathcal U[0.05, 1]$, **drop empty blocks** rather than resampling (resolves §2.3 vs §6.1: resampling at $t = 0.05$ still adds a $\approx 1.24\times$ bias since $(1-0.05)^{32} \approx 0.194$). Canvas modes: iid 40% / position-dependent (Efficient-DLM, $\beta = 0.217$ for $\lambda = 0.1$) 35% / semi-AR suffix (random split $i \sim \mathcal U\{0..31\}$) 25%. If staying on LAD without A3, over-sample fully-masked ($i = 0$) canvases on block 0. Emit answer-only frontier indices (`region == 0`) for every canvas. Mix parent-generated rows (§6.3). |
+| `tower.py` | Keep `last_hidden_state` at answer positions from `tower_fill`. Add `teacher_topk(lm, h, k=64)`: `lm_head` + `logit_softcap`, top-64 log-probs plus tail mass, under `no_grad`. **Exclude `region == 1` (pad) slots** — `ids` stops at `p + a`, so pad slots have no tower hidden state. |
+| `loss.py` | **Composite loss** (§6.2). Global per-token normalisation across the batch. Apply $w(t) = \min(1/t, 1/t_{\min})$ on **iid** canvases only; use $w = 1$ on D1 and semi-AR canvases. |
+| `patches.py`, `sampler.py` | Canvas-only `MASK` embedding delta (2,304 parameters, zero-init), gated on the boolean `masked` tensor (and track a boolean mask in `sampler.py` L47 instead of `x[0, 1:] == MASK_ID`). Add **confidence-thresholded dynamic committing** (commit all slots $> \tau$, else top-1) and optional remasking to `sampler.py`. Add **batched AR generation** for the A3 pilot and V4 parent references. Optional `k_proj` LoRA (r = 64–128) and adaLN gates behind flags. |
+| `evaluate.py`, `sanity.py` | Eval suite (§6.4). Report **answer-only and pad-only CE separately** in V1 (`evaluate.py` currently averages answer and pad slots equally). Replace the copy test with the right-context gain test (V3). LoopCD sweep off by default. |
 | deps | `causal_conv1d` is installed best-effort and its use is logged (done 2026-12-07). Measure the speed-up in the first pilot. |
 
 ### 6.2 Composite loss for stage 1, with initial weights
 
-For each canvas (block b, mask M, frontier set 𝓕 ⊆ M, teacher top-k distribution q_i from the tower):
+For each canvas (block $b$, mask $M$, **answer-only** frontier set $\mathcal F \subseteq M \cap \{i:\text{region}_i = 0\}$, teacher top-$k$ distribution $q_i$ from the tower on `region == 0` slots):
 
 $$
-\mathcal L = \underbrace{\frac{1}{N_{\text{tok}}}\sum_{\text{blocks}}\sum_{i\in M\setminus\mathcal F} \rho_i\,\min\!\big(\tfrac1t,\tfrac1{t_{\min}}\big)\,\mathrm{CE}(x_i, p_{\theta,i})}_{\text{B1: unbiased, clipped, per-token}}
-\;+\;\lambda_F\,\underbrace{\frac{1}{N_{\mathcal F}}\sum_{i\in\mathcal F}\mathrm{KL}_{\text{top-}k}(q_i\,\|\,p_{\theta,i})}_{\text{A1: exact frontier KD}}
-\;+\;\lambda_P\,\underbrace{\frac{1}{N_{M}}\sum_{i\in M\setminus\mathcal F}\mathrm{KL}_{\text{top-}k}(q_i\,\|\,p_{\theta,i})}_{\text{A2: pilot arm only}}
+\mathcal L = \underbrace{\frac{1}{N_{\text{tok}}}\sum_{\text{blocks}}\sum_{i\in M\setminus\mathcal F} \rho_i\,w_b\,\mathrm{CE}(x_i, p_{\theta,i})}_{\text{B1: clipped, global per-token}}
+\;+\;\lambda_F\,\underbrace{\frac{1}{\max(1, N_{\mathcal F})}\sum_{i\in\mathcal F}\mathrm{KL}_{\text{top-}k}(q_i\,\|\,p_{\theta,i})}_{\text{A1: exact frontier KD (answer-only)}}
+\;+\;\lambda_P\,\underbrace{\frac{1}{\max(1, N_{M,\text{ans}})}\sum_{i\in (M\setminus\mathcal F)\cap\text{ans}}\mathrm{KL}_{\text{top-}k}(q_i\,\|\,p_{\theta,i})}_{\text{A2: pilot arm only}}
 $$
 
-- **Region weights.** ρ_i = 1 for answer slots and 0.25 for pad slots. This replaces the 0.9/0.1 per-block split with per-token weights.
-- **Weights.** λ_F = 1.0 and λ_P = 0 in the main arm; λ_P = 0.2 in the A2 arm. t_min = 0.05. Top-k = 64.
-- **Top-k KL.** KL_top-k is computed over the teacher's top 64 tokens plus one tail bucket: Σ_{v∈K} q(v) log(q(v)/p(v)) + q(tail) log(q(tail)/p(tail)).
-- **Stage 2** adds C1 certainty forcing, β = 0.5 rising to 2 at T = 0.5 [dParallel's values], once V2 and the style metrics show the target is fixed.
+- **Canvas weight $w_b$.** $w_b = \min(1/t, 1/t_{\min})$ with $t_{\min} = 0.05$ on **iid** canvases only; **$w_b = 1$** on D1 (per-position probability) and semi-AR suffix canvases, where a scalar $1/t$ is not an ELBO weight.
+- **Pad slots excluded from A1/A2.** `tower_fill` stops at `p + a` (`data.py` L187–195), so `region == 1` slots have no tower hidden state. They receive B1 CE only ($\rho_i = 0.25$ vs $\rho_i = 1$ for answer slots).
+- **Frontier weight $\lambda_F$.** Because $N_{\mathcal F} \approx 10$ per update against $N_{\text{tok}} \approx 500\text{–}700$, setting $\lambda_F = 1.0$ with $1/N_{\mathcal F}$ normalisation gives each frontier slot $\sim 30\text{–}60\times$ the gradient weight of a regular masked slot (high variance, and potentially dominating the update). Start with **$\lambda_F = 0.2$** (or normalise A1 by $N_{\text{tok}}$ instead of $N_{\mathcal F}$ if per-token parity is desired) and log A1's gradient norm separately. $\lambda_P = 0$ in the main arm; $\lambda_P = 0.2$ in the A2 arm. Top-$k = 64$.
+- **Global micro-batch denominators.** `train.py` L58–66 must precompute $N_{\text{tok}}$, $N_{\mathcal F}$, and $N_{M,\text{ans}}$ across the full update *before* the micro-batch loop, and divide each micro-batch's summed terms by those global totals (replacing `w = len(idx) / Bc`).
+- **Top-$k$ KL.** $\mathrm{KL}_{\text{top-}k}$ is computed over the teacher's top 64 tokens plus one tail bucket: $\sum_{v\in K} q(v)\log(q(v)/p(v)) + q(\text{tail})\log(q(\text{tail})/p(\text{tail}))$.
+- **Stage 2** adds C1 certainty forcing, $\beta = 0.5$ rising to $2$ at $T = 0.5$ [dParallel's values], only if sampler-side dynamic thresholding (C3) does not already resolve P2 and once V2 and the style metrics show the target is fixed.
 
 ### 6.3 Data, masking and blocks
 
@@ -656,26 +664,34 @@ $$
 
 ### 6.5 Run order and arms
 
-1. **Baseline eval** of step 25,000 (V1–V4 plus the parent references). It fixes the numbers that every guard compares against.
-2. **Pilots**, 1,000 updates each from step 25,000, with a fresh schedule (warmup 200, peak 1e-5):
-   - **(a) Control:** old loss, fresh LR. Tests P4.
-   - **(b) Main:** B1 + D1/semi-AR + A1 + `MASK` embedding.
-   - **(c) Main + A2** (λ_P = 0.2).
-   - **(d) Main + k-LoRA r = 256.**
+1. **First GPU session: cheap diagnostics (~5–6 CU total).** Run *before* V4 parent references or any training pilots:
+   - **Lite baseline of `step-25000` (≈1.5 CU):** V1 (per-block, answer vs pad), V2 (frontier KL), V3 (right-context gain).
+   - **Batched parent-generation throughput pilot (≤3 CU):** batch 16–32 AR generation on 512 LAD + 512 OOD prompts (`max_new_tokens=512`). Measure tokens/s and project the cost of 50k rows.
+   - **Sampler confidence-threshold sweep on `step-25000` (≈1 CU):** test C3 dynamic thresholding ($\tau$ sweep) on the 8 code prompts at NFE 16/8 to see how much of P2 disappears at 0 training cost.
+2. **Full V4 baseline references using batched parent generation (≈11–12 CU instead of ≈22 CU):** batching cuts the 48 parent AR references from ≈12 CU (batch 1, ~100 s/prompt) to ≈1–2 CU.
+3. **Data decision (A3) *before* training pilots:**
+   - **Go** if 50k parent-generated rows cost ≤ 40 CU: generate the 50% parent + 50% LAD (`maxlen` 512) dataset first, so all pilots train on the real target (where A1 and B1 agree rather than fight).
+   - **No-go:** stay on LAD, over-sample fully-masked ($i = 0$) block-0 canvases for A1, and rely on A1 (+ A2 if V3 holds).
+4. **Pilots**, 1,000 updates each from `step-25000`, with a fresh schedule (warmup 200, peak 1e-5). Unbundled so estimator and masking/KD effects stay attributable:
+   - **(a) Control:** old loss, fresh LR (tests P4).
+   - **(b1) Estimator only:** B1 (clipped $t$, drop empty, global per-token) + `MASK` embedding.
+   - **(b2) Main:** B1 + D1/semi-AR + A1 ($\lambda_F = 0.2$) + `MASK` embedding.
+   - **(c) Main + A2** ($\lambda_P = 0.2$).
+   - **(d) Main + `k_proj` LoRA (r = 64–128).**
    - Optional **(e) Main + B2** complementary masking on 50% of blocks.
-   - Pick by V2 first (parent retention), then V1 per-block, with V3 as a guard. A2 is kept only if V3 does not drop.
-3. **Main stage 1:** 8,000–10,000 updates of the winning configuration, with lite evals every 500 updates and a full V4 at the end.
-4. **Stage 2:** add C1 certainty forcing, then evaluate the NFE sweep.
-5. **Stage 3** (later): OPDLM-style on-policy rollouts with A1/A2 targets, CrossDLM marginals, and S = 16 adaptation.
+   - Pick by V2 first (parent retention), then V1 per-block (on parent held-out if A3 is active), with V3 as a guard. A2 is kept only if V3 does not drop.
+5. **Main stage 1:** 8,000–10,000 updates of the winning configuration, with lite evals every 500 updates and a full V4 at the end.
+6. **Stage 2:** add C1 certainty forcing (if C3 sampler thresholding left meaningful P2 errors), then evaluate the NFE sweep.
+7. **Stage 3** (later): OPDLM-style on-policy rollouts with A1/A2 targets, CrossDLM marginals, and S = 16 adaptation.
 
 ### 6.6 Abort guards (lite evals every 500 updates; Watch every update)
 
 | Guard | Rule |
 |---|---|
-| G1 divergence | loss EMA > 2× best for 50 updates (unchanged, but now survives resume) |
+| G1 divergence | loss EMA > 2× best for 50 updates (unchanged, now survives resume) |
 | G2 no progress | EMA not below 0.99× the mean of the **new run's** first 200 updates by update 1,500 (the composite loss has a new scale) |
 | G3 parent retention | V2 frontier KL more than 10% above its running best for 2 consecutive lite evals, or not below the step-25,000 value by update 1,000 |
-| G4 denoising | V1 overall LAD CE > 1.49 (1.441 + 0.05) for 2 consecutive lite evals |
+| G4 denoising | **On parent-data held-out CE** (once A3 exists): > running best + 0.05 for 2 consecutive lite evals. **Do not abort on LAD CE > 1.49:** 19% of LAD validation rows start with the boilerplate template that `step-25000` predicts with near-zero CE, so successfully fixing P1 *will* raise LAD CE. Log LAD CE as monitor-only (or guard only high-context non-opening slots). |
 | G5 right context | V3 gain < 80% of the step-25,000 value |
 | G6 stability | > 5% of updates in a 500-update window flagged `grad_spike` → warn and halve LR once; a second time → abort |
 | G7 budget | `cu_limit` per arm (pilot 12 CU; main 130 CU) |
@@ -687,9 +703,9 @@ The last run cost 215.7 CU for 25,000 updates, which is **0.00863 CU per update*
 
 | Item | Multiplier against an old update | CU |
 |---|---|---:|
-| Baseline eval, including one-time parent references | — | ≈23 |
-| Parent-data throughput pilot | — | ≤3 |
-| Pilots (a)–(d), 1,000 updates each | 1.0 / 1.03 / 1.03 / ≈1.1 | ≈36 |
+| Diagnostic session: lite baseline (V1–V3) + batched gen pilot + C3 sampler sweep | — | ≈5.5 |
+| Full V4 baseline (DLM ≈10 CU + **batched** parent references ≈1–2 CU) | — | ≈11–12 |
+| Pilots (a), (b1), (b2), (c), (d), 1,000 updates each | 1.0 / 1.0 / 1.03 / 1.03 / ≈1.08 | ≈45 |
 | Pilot (e), complementary masking on 50% of blocks | ≈1.33 | ≈11.5 |
 | Main stage 1, 10,000 updates, LAD only | ≈1.05 | ≈91 |
 | … with 50% parent data at maxlen 512 (more blocks per update) | ≈1.3–1.6 [infer] | ≈112–138 |
@@ -697,13 +713,25 @@ The last run cost 215.7 CU for 25,000 updates, which is **0.00863 CU per update*
 | Parent data generation (50k rows) | from pilot | go if ≤40 |
 | **Stage-1 programme total** | | **≈215–300 CU** (≈1.0–1.4× the last run) |
 
-A cheaper path is about 180 CU: drop pilot (e), run main for 8k updates with 16 lite evals, and stay on LAD only. The `causal_conv1d` kernel may lower all of these figures; this is unmeasured.
+A cheaper path is about 175 CU: drop pilot (e) and either (c) or (d) based on V3, run main for 8k updates with 16 lite evals, and stay on LAD only if A3 is no-go. The `causal_conv1d` kernel may lower all of these figures; this is unmeasured.
 
 ### 6.8 What would change this plan
 
 - **The control arm (a) matches the main arm on V2.** Then the gain was LR, not the loss. Keep the losses only if V4 improves.
 - **V3 is already high at step 25,000.** Then the model uses right context well, and A2's bias risk becomes the main concern.
 - **V2 is already small at step 25,000 while style still collapses.** Then the problem is chiefly the data (A3), not the objective at frontier slots.
+
+### 6.9 Revision notes (2026-12-07 code & plan review)
+
+This document was audited against `src/inkling_dlm/*.py` before Stage 0 implementation. The diagnosis (P1–P8), the retraction of the copy-test claim, and the rejection of zero-init dense residuals stand unchanged. Seven plan-level changes were folded into §3–§6 above:
+
+1. **A3 promoted ahead of A1-on-LAD (Corollary 4, §4.7, §6.5).** Proposition 3.2 is exact *given the prefix*, but on LAD every prefix past `(block 0, slot 0)` is already LAD-styled, so $p_{\text{AR}}$ mostly continues in LAD style; meanwhile `(block 0, slot 0)` is a frontier slot on only ~1–2% of block-0 canvases while B1 trains LAD's boilerplate on the other ~98%. A1 also cannot fix P7 (blocks $\ge 4$, contexts $> 256$). Running the batched generation pilot first and generating A3 before the 1k-update pilots lets A1 and B1 agree on the same target.
+2. **Guard G4 changed from `LAD CE > 1.49` to parent-data held-out CE (§6.6).** Because 19% of LAD validation rows open with the exact boilerplate template that `step-25000` predicts with near-zero CE, successfully undoing P1 *will* raise LAD CE and trigger a false abort. Also noted that `evaluate.py` currently averages answer and pad slots equally, so V1 should split them.
+3. **Pad-slot tower boundary (§3.2 Corollary 5, §6.1, §6.2).** `data.py` L187–195 stops `ids` at `p + a`, so `tower_fill` produces no valid hidden states for `region == 1` (EOS pad) slots (36% of blocks). A1 and A2 must exclude `region == 1`.
+4. **Composite-loss normalisation, micro-batching, and non-iid weighting (§6.1, §6.2).** Dividing A1 by $N_{\mathcal F} \approx 10$ with $\lambda_F = 1.0$ gives each frontier slot ~30–60× the gradient weight of a regular masked slot (high variance, not "weak"), so initial $\lambda_F$ is lowered to `0.2`. Global batch denominators ($N_{\text{tok}}, N_{\mathcal F}$) must be precomputed before `train.py`'s micro-batch loop (replacing `len(idx)/Bc`). Empty blocks are dropped rather than resampled (resolving §2.3 vs §6.1; resampling at $t = 0.05$ adds a $\approx 1.24\times$ bias), and scalar $\min(1/t, 1/t_{\min})$ is restricted to iid canvases ($w = 1$ on D1 and semi-AR).
+5. **Run order & batched V4 references (§6.5, §6.7).** `sanity.py`'s 100 s/prompt AR speed was batch-1 memory-bandwidth-bound on packed experts. Running the batched generation pilot (≤3 CU) + lite baseline (V1–V3, ≈1.5 CU) *first* cuts V4 parent-reference cost from ≈12 CU to ≈1–2 CU and settles A3 before spending 36–47 CU on LAD-only pilots. Pilot (b) is also split into `(b1) B1 only` and `(b2) B1 + D1/semi-AR + A1` so estimator and masking/KD effects remain attributable.
+6. **Zero-training-cost sampler check for P2 (§1.6, §4.3 C3, §6.5).** `sampler.py` L38–58 forces fixed `k = per_step(block, K)` commits per step with no confidence threshold and no remasking (despite its docstring). Testing confidence-thresholded dynamic committing ($\tau$ sweep) on `step-25000` costs ~1 CU and should precede Stage 2 certainty forcing (C1).
+7. **Implementation details (§5.4, §6.1).** Gate the canvas-only `MASK` embedding delta on the boolean `masked` tensor (and track a boolean mask in `sampler.py` L47 instead of `== MASK_ID`) so literal `"MASK"` tokens are never conflated with masked slots. Size the `k_proj` LoRA ablation at $r = 64\text{–}128$ (5.1M–10.2M params) rather than $r = 256$ given the $\approx 1.4$ stable rank on $q/v$.
 
 ---
 ## 7. Evidence and limits
