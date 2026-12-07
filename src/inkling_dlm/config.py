@@ -143,6 +143,7 @@ class RunConfig:
     # Never deleted or overwritten by any code path (checkpoint.guard): these are added to the built-in list
     # (checkpoint.PROTECTED), which cannot be removed from here. Relative paths are relative to the repository root.
     protected_paths: list = field(default_factory=lambda: ["outputs/ckpts/step-25000"])
+    keep_dir: str = "outputs/ft"           # local copies for final eval (weights, results, data); guarded
     protected_artifacts: list = field(default_factory=lambda: ["ckpt-main:step-25000"])   # collection:alias
 
     def to_dict(self) -> dict[str, Any]:

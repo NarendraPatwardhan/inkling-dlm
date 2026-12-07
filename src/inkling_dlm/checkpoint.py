@@ -2,6 +2,8 @@
 only after the final rename; `.partial` directories are ignored and cleaned. The last `keep` states are kept."""
 from __future__ import annotations
 
+import hashlib
+import json
 import random
 import shutil
 from pathlib import Path
@@ -10,7 +12,8 @@ import numpy as np
 import torch
 
 ROOT = Path(__file__).resolve().parents[2]
-PROTECTED = ("outputs/ckpts/step-25000",)               # the fine-tuning start: built in, whatever a config says
+PROTECTED = ("outputs/ckpts/step-25000",)              # frozen: never created into, deleted, or overwritten
+KEEP = ("outputs/ft",)                                  # add-only: new files ok; existing files never deleted
 PROTECTED_ARTIFACTS = ("ckpt-main:step-25000",)         # W&B collection:alias, likewise
 
 
@@ -18,22 +21,70 @@ class Protected(RuntimeError):
     """A deletion or overwrite of the protected step-25000 state (local or W&B) was refused."""
 
 
+def _abs(p) -> Path:
+    p = Path(p)
+    return (p if p.is_absolute() else ROOT / p).resolve()
+
+
+def frozen_paths(cfg=None) -> list[Path]:
+    """Paths that may not be created into, deleted, or overwritten (the step-25000 start)."""
+    return [_abs(p) for p in list(PROTECTED) + list(getattr(cfg, "protected_paths", None) or [])]
+
+
+def keep_paths(cfg=None) -> list[Path]:
+    """Add-only roots: new files may be placed; existing files and the root itself may not be removed."""
+    extra = [getattr(cfg, "keep_dir", None)] if cfg is not None else []
+    return [_abs(p) for p in list(KEEP) + [e for e in extra if e]]
+
+
 def protected_paths(cfg=None) -> list[Path]:
-    out = []
-    for p in list(PROTECTED) + list(getattr(cfg, "protected_paths", None) or []):
-        p = Path(p)
-        out.append((p if p.is_absolute() else ROOT / p).resolve())
-    return out
+    return frozen_paths(cfg) + keep_paths(cfg)
 
 
 def guard(*paths, cfg=None):
-    """Raise Protected if any path is, is inside, or contains (so removing it would remove) a protected path.
-    Symlinks are resolved first. Every deletion, rename-over and overwrite in the package goes through this."""
+    """Raise Protected if any path is a frozen or keep root, an ancestor of one, a (possibly missing) path
+    inside a frozen root, or an *existing* path inside a keep root. A not-yet-existing path under a keep
+    dir may be created (place). Symlinks are resolved first."""
+    frozen, kept = frozen_paths(cfg), keep_paths(cfg)
     for path in paths:
         p = Path(path).resolve()
-        for q in protected_paths(cfg):
-            if p == q or q in p.parents or p in q.parents:
-                raise Protected(f"refusing to touch {path}: it is, contains or lies inside the protected state {q}")
+        for q in frozen + kept:
+            if p == q or p in q.parents:
+                raise Protected(f"refusing to touch {path}: it is or contains the protected state {q}")
+        for q in frozen:
+            if q in p.parents:
+                raise Protected(f"refusing to touch {path}: it lies inside the frozen state {q}")
+        for q in kept:
+            if q in p.parents and p.exists():
+                raise Protected(f"refusing to touch {path}: it lies inside the protected keep dir {q}")
+
+
+def sha256(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def place(src, dest, cfg=None) -> Path:
+    """Move src to dest. A dest inside a protected keep directory is never overwritten with different bytes
+    (matching digest: left alone). An unprotected dest is replaced. dest may be a new path under a keep dir."""
+    src, dest = Path(src), Path(dest)
+    if dest.exists():
+        same = src.is_file() and dest.is_file() and sha256(src) == sha256(dest)
+        if same:
+            if src.resolve() != dest.resolve():
+                src.unlink(missing_ok=True)
+            return dest
+        guard(dest, cfg=cfg)     # raises Protected if dest is kept; unprotected dest is replaced
+        if dest.is_dir():
+            rmtree(dest, cfg)
+        else:
+            dest.unlink()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(src), str(dest))
+    return dest
 
 
 def rmtree(path, cfg=None, ignore_errors: bool = True):
@@ -141,12 +192,41 @@ def load_state(cfg, pm, opt=None, sched=None, path: str | Path | None = None) ->
     return {k: v for k, v in st.items() if k not in ("trainable", "opt", "sched", "rng")} | {"path": str(path)}
 
 
+def save_weights(pm, dest, step: int, cfg, extra: dict | None = None) -> Path:
+    """Write dest/weights.pt (trainable tensors, step, config; no optimizer) and dest/meta.json (sha256, bytes, step).
+    Existing dest files with the same digest are left alone. Returns dest."""
+    dest = Path(dest)
+    incoming = ROOT / "outputs" / ".incoming" / (dest.name or "weights")
+    incoming.mkdir(parents=True, exist_ok=True)
+    f = incoming / "weights.pt"
+    torch.save({"trainable": trainable_state(pm), "step": int(step), "config": cfg.to_dict(),
+                "extra": extra or {}}, f)
+    meta = {"sha256": sha256(f), "bytes": f.stat().st_size, "step": int(step),
+            "name": getattr(cfg, "name", "")}
+    (incoming / "meta.json").write_text(json.dumps(meta, indent=1))
+    dest.mkdir(parents=True, exist_ok=True)
+    place(f, dest / "weights.pt", cfg)
+    place(incoming / "meta.json", dest / "meta.json", cfg)
+    return dest
+
+
+def _weights_file(path) -> Path:
+    path = Path(path)
+    if path.is_file():
+        return path
+    for name in ("weights.pt", "state.pt"):
+        if (path / name).exists():
+            return path / name
+    raise FileNotFoundError(f"no weights.pt or state.pt in {path}")
+
+
 def load_weights(pm, path, new: list | None = None) -> dict:
     """Start a fresh run from a state's trainable tensors only (no optimizer, scheduler or RNG): round 2 starts from
     step-25000 with a new AdamW and schedule (docs/next-finetune.md §6.1). Tensors of `new` (zero-init parameters added
     since: MASK delta, k_proj LoRA) may be absent from the state and keep their initialisation; any other mismatch
-    raises. Returns {"step", "path", "loaded", "kept_init"}."""
-    st = torch.load(Path(path) / "state.pt", map_location="cpu", weights_only=False)
+    raises. Accepts a state directory, a weights-only directory, or a weights.pt/state.pt file.
+    Returns {"step", "path", "loaded", "kept_init"}."""
+    st = torch.load(_weights_file(path), map_location="cpu", weights_only=False)
     params = dict(pm.named_parameters())
     new_ids = {id(p) for p in (new or [])}
     missing = [n for n in st["trainable"] if n not in params]

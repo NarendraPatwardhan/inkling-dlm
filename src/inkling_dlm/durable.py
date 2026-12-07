@@ -8,13 +8,14 @@ refuses to start if it fails. Uses only the W&B key the job already needs (Googl
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import tempfile
 import time
 from pathlib import Path
 
-from .checkpoint import Protected, delete_artifact, guard, rename, rmtree
+from .checkpoint import Protected, ROOT, artifact_protected, delete_artifact, guard, place, rename, rmtree, sha256
 
 
 def _api(cfg):
@@ -39,11 +40,7 @@ def wipe_cache():
 
 
 def _sha(p: Path) -> str:
-    h = hashlib.sha256()
-    with open(p, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    return sha256(p)
 
 
 def _missing(e: Exception) -> bool:
@@ -177,9 +174,13 @@ def fetch(cfg, name: str, dest, check_sha: bool = True) -> Path:
 
 def put(tracker, name: str, files, kind: str = "result", metadata: dict | None = None):
     """Upload files (diag.json, V4 references, parent-data shards) as a new version of artifact `name`; files already
-    uploaded in an earlier version are deduplicated by W&B. Returns the logged artifact (`.wait()` to block)."""
+    uploaded in an earlier version are deduplicated by W&B. Records per-file sha256 in metadata. Returns the logged
+    artifact (`.wait()` to block)."""
     import wandb
-    art = wandb.Artifact(name, type=kind, metadata=metadata or {})
+    files = [Path(f) for f in files if Path(f).exists()]
+    meta = dict(metadata or {})
+    meta.setdefault("files", {f.name: {"sha256": _sha(f), "bytes": f.stat().st_size} for f in files})
+    art = wandb.Artifact(name, type=kind, metadata=meta)
     for f in files:
         art.add_file(str(f))
     return tracker.run.log_artifact(art, aliases=["latest"])
@@ -218,3 +219,177 @@ def ensure(cfg, path, name: str) -> bool:
             rename(f, path.parent / f.name, cfg)
     rmtree(tmp, cfg)
     return path.exists()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Weights-only finalize (W&B) and the local keep directory (outputs/ft)
+# ---------------------------------------------------------------------------------------------------------------
+
+def keep_dir(cfg=None) -> Path:
+    """Local directory that holds everything needed for final eval and pick. Created on first use; guarded."""
+    rel = (getattr(cfg, "keep_dir", None) or "outputs/ft")
+    p = Path(rel)
+    return p if p.is_absolute() else ROOT / p
+
+
+def keep_files(subdir: str, files, cfg=None) -> Path:
+    """Copy files into outputs/ft/<subdir>/, never overwriting a different existing file. Returns the dest dir."""
+    dest = keep_dir(cfg) / subdir
+    dest.mkdir(parents=True, exist_ok=True)
+    incoming = ROOT / "outputs" / ".incoming" / subdir
+    incoming.mkdir(parents=True, exist_ok=True)
+    for f in files:
+        f = Path(f)
+        if not f.exists() or not f.is_file():
+            continue
+        tmp = incoming / f.name
+        if tmp.exists():
+            tmp.unlink()
+        shutil.copy2(f, tmp)
+        place(tmp, dest / f.name, cfg)
+    return dest
+
+
+def push_weights(tracker, cfg, weights_dir, step: int):
+    """Upload a weights-only directory as artifact weights-<name> (type=weights), aliases latest and step-N."""
+    import wandb
+    weights_dir = Path(weights_dir)
+    f = weights_dir / "weights.pt"
+    meta = json.loads((weights_dir / "meta.json").read_text()) if (weights_dir / "meta.json").exists() else {}
+    meta.update({"step": int(step), "sha256": _sha(f), "bytes": f.stat().st_size, "kind": "weights"})
+    art = wandb.Artifact(f"weights-{cfg.name}", type="weights", metadata=meta)
+    art.add_file(str(f), skip_cache=True)
+    if (weights_dir / "meta.json").exists():
+        art.add_file(str(weights_dir / "meta.json"))
+    art = tracker.run.log_artifact(art, aliases=["latest", f"step-{step}"])
+    art.wait(timeout=3600)
+    return art
+
+
+def push_final_state(tracker, cfg, state_dir, step: int):
+    """The main run's last full state, as artifact final-<name> (type=checkpoint). Pilots do not keep one."""
+    import wandb
+    f = Path(state_dir) / "state.pt"
+    art = wandb.Artifact(f"final-{cfg.name}", type="checkpoint",
+                         metadata={"step": int(step), "sha256": _sha(f), "bytes": f.stat().st_size, "kind": "final"})
+    art.add_file(str(f), policy="immutable", skip_cache=True)
+    art = tracker.run.log_artifact(art, aliases=["latest", "final", f"step-{step}"])
+    art.wait(timeout=3600)
+    return art
+
+
+def drop_full_states(cfg, keep_final: bool = False):
+    """Delete this run's rolling full-state versions in ckpt-<name>. Never touches a protected artifact
+    (ckpt-main:step-25000). If keep_final, versions aliased `final` are left (unused: the main run stores its last
+    full state as final-<name> instead)."""
+    try:
+        arts = list(_api(cfg).artifacts("checkpoint", _path(cfg, _collection(cfg))))
+    except Exception as e:
+        if not _missing(e):
+            print(f"[durable] drop_full_states skipped: {type(e).__name__}", flush=True)
+        return
+    for a in arts:
+        if artifact_protected(a, cfg):
+            print(f"[durable] kept protected {a.name}", flush=True)
+            continue
+        if keep_final and "final" in (a.aliases or []):
+            continue
+        try:
+            delete_artifact(a, cfg)
+        except Protected:
+            print(f"[durable] kept protected {a.name}", flush=True)
+        except Exception as e:
+            print(f"[durable] could not delete {a.name}: {type(e).__name__}", flush=True)
+
+
+def finalize_run(cfg, tracker, weights_dir, step: int, state_dir=None, is_main: bool = False):
+    """A finished (or aborted) run: upload weights-only, for the main run also its last full state, then drop this
+    run's rolling full-state versions on W&B. The starting ckpt-main:step-25000 is never touched."""
+    if tracker is None or getattr(getattr(tracker, "run", None), "settings", None) is None:
+        return
+    if getattr(tracker.run.settings, "mode", "online") == "offline":
+        return
+    try:
+        push_weights(tracker, cfg, weights_dir, step)
+        if is_main and state_dir and (Path(state_dir) / "state.pt").exists():
+            push_final_state(tracker, cfg, state_dir, step)
+        drop_full_states(cfg, keep_final=False)
+    except Exception as e:
+        print(f"[durable] finalize_run: {type(e).__name__}: {e}", flush=True)
+
+
+def _place_downloaded(src_dir, dest, cfg, files_meta=None):
+    """Move files from a downloaded artifact directory into dest, verifying sha256 when metadata has it."""
+    src_dir, dest = Path(src_dir), Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    files_meta = files_meta or {}
+    for f in src_dir.iterdir():
+        if not f.is_file():
+            continue
+        rec = files_meta.get(f.name) or {}
+        if rec.get("sha256") and _sha(f) != rec["sha256"]:
+            raise RuntimeError(f"{f.name} sha256 does not match the artifact metadata")
+        place(f, dest / f.name, cfg)
+
+
+def collect(cfg=None) -> dict:
+    """Pull everything needed for final eval and pick into outputs/ft/, sha256-checked against W&B metadata.
+    Idempotent: existing kept files with the same digest are left alone. Missing artifacts are skipped.
+    Returns {subdir: [files kept or skipped]}."""
+    from .config import RunConfig
+    from .tracking import load_wandb_key
+    cfg = cfg or RunConfig()
+    out, dest_root = {}, keep_dir(cfg)
+    dest_root.mkdir(parents=True, exist_ok=True)
+    if getattr(cfg, "wandb_mode", "online") != "online":
+        return {"skipped": "offline"}
+    try:
+        load_wandb_key(cfg)
+        api = _api(cfg)
+    except Exception as e:
+        print(f"[durable] collect: cannot reach W&B ({type(e).__name__})", flush=True)
+        return {"skipped": type(e).__name__}
+
+    def _one(name, subdir, want_sha_file=None):
+        dest = dest_root / subdir
+        tmp = ROOT / "outputs" / ".incoming" / f"collect-{subdir.replace('/', '-')}"
+        try:
+            art = api.artifact(_path(cfg, name if ":" in name else f"{name}:latest"))
+        except Exception as e:
+            print(f"[durable] collect: {name} not available ({type(e).__name__})", flush=True)
+            return
+        rmtree(tmp, cfg)
+        tmp.mkdir(parents=True, exist_ok=True)
+        art.download(root=str(tmp), skip_cache=True)
+        wipe_cache()
+        meta = art.metadata or {}
+        if want_sha_file and meta.get("sha256"):
+            f = tmp / want_sha_file
+            if f.exists() and _sha(f) != meta["sha256"]:
+                raise RuntimeError(f"downloaded {art.name} {want_sha_file} does not match its recorded sha256")
+        _place_downloaded(tmp, dest, cfg, meta.get("files"))
+        # weights / final state: also place the named file if metadata has a top-level sha256
+        if want_sha_file and (tmp / want_sha_file).exists():
+            place(tmp / want_sha_file, dest / want_sha_file, cfg)
+        rmtree(tmp, cfg)
+        out[subdir] = sorted(p.name for p in dest.iterdir() if p.is_file())
+        print(f"[durable] kept {art.name} -> {dest}", flush=True)
+
+    _one("diag", "diag")
+    _one("v4refs", "v4")
+    # any v4-<tag> result
+    try:
+        for c in api.artifact_type("result").collections():
+            n = c.name
+            if n.startswith("v4-") and n != "v4refs":
+                _one(f"{n}:latest", "v4")
+    except Exception:
+        pass
+    _one("pgen", "gen")
+    for arm in ("a", "b1", "b2", "c", "d", "e"):
+        _one(f"weights-ft-{arm}", f"ft-{arm}", "weights.pt")
+    _one("weights-ft-main", "ft-main", "weights.pt")
+    _one("final-ft-main", "ft-main", "state.pt")
+    # pick.json if uploaded
+    _one("pick", "pick")
+    return out
