@@ -378,12 +378,28 @@ def cmd_pull(a=None):
     OUT.mkdir(parents=True, exist_ok=True)
     for name in ("run.log", "run.exit", "sanity.log", "sanity.exit", "train.exit"):     # the last three: vm_main.sh only
         colab("download", "-s", SID, f"{JOB}/{name}", str(OUT / name), timeout=180, capture=True)
-    # run directories on the VM disk (configs/a100-gates.yaml, configs/a100.yaml). States are not pulled: they are
-    # W&B artifacts (ckpt-main); there is no Drive mount.
+    # run directories on the VM disk (configs/a100-gates.yaml, configs/a100.yaml). Full rolling states stay on W&B
+    # while a run is in progress; when it finishes they are replaced by a weights-only artifact, and collect() below
+    # copies everything needed for final eval into outputs/ft/.
     for rd in ("/content/inkling-dlm/runs/gates", "/content/runs/main"):
         for f in ("gates.json", "sanity.json", "loopcd.json"):
             colab("download", "-s", SID, f"{rd}/{f}", str(OUT / f"{Path(rd).name}-{f}"), timeout=120,
                   capture=True)
+    # round-2 results already written on the VM keep dir (best effort; collect() is the sha256-checked source)
+    keep_vm = f"{J}/outputs/ft"
+    try:
+        colab("download", "-s", SID, keep_vm, str(ROOT / "outputs" / "ft"), timeout=600, capture=True)
+    except Exception as e:
+        print(f"VM keep dir not downloaded ({type(e).__name__}); will collect from W&B", flush=True)
+    try:
+        if str(ROOT / "src") not in sys.path:
+            sys.path.insert(0, str(ROOT / "src"))
+        from inkling_dlm.durable import collect
+        from inkling_dlm.config import load_config
+        cfg = load_config(ROOT / "configs" / "a100.yaml")
+        print("collect from W&B ->", collect(cfg), flush=True)
+    except Exception as e:
+        print(f"collect from W&B failed: {type(e).__name__}: {e}", flush=True)
     print(f"pulled -> {OUT}", flush=True)
 
 

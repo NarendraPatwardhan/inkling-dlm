@@ -251,3 +251,18 @@ schedule), resumes from it, and refuses the name `main` so the round-1 `ckpt-mai
 Lite evals run every 500 updates (guards G3–G6); G1/G2 come from the Watch; G7 is `cu_limit`. The last cell unassigns
 the runtime when `STOP_WHEN_DONE` is true.
 
+### Where things are stored (W&B vs this computer)
+
+`outputs/ckpts/step-25000` stays on this computer, read-only, and no code path can delete it. W&B is free to hold
+whatever a run needs:
+
+* While a pilot or the main run is in progress, its rolling full state is uploaded as `ckpt-<name>` (resumable).
+* When the run finishes (or aborts), that is replaced by a weights-only artifact `weights-<name>` (trainable tensors,
+  config, step, sha256; no optimizer). The main run also stores its last full state as `final-ft-main`. The rolling
+  full-state versions of that run are then deleted. `ckpt-main:step-25000` is never deleted.
+* Stage results (`diag`, `v4refs`, `v4-<tag>`, `pgen`, `pick`) stay as W&B result artifacts.
+
+`colab_ctl.py pull` (which `wait` already runs when a job ends) and each stage's own finish copy everything needed
+for final evaluation and pick onto this computer, under `outputs/ft/`, with sha256 checks against W&B. That directory
+is protected by the same deletion guard. `pick`, lite evals and V4 can run from these files alone (plus step-25000).
+
