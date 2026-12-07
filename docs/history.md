@@ -60,14 +60,14 @@ Times are Europe/Rome (UTC+1). The published `git` history on `main` begins at `
 | 2026-12-01 | Retry until an A100 is assigned (40 GB or 80 GB accepted). |
 | 2026-12-04 | W&B account is on the Free plan (5 GB artifact storage). An 80-update overfit job was launched at 22:02 on an A100. A box-side keepalive freeze at 22:31 was followed by Colab reclaiming the A100 at 22:53, mid-run; durable W&B states and a box keepalive were the response. |
 | 2026-12-05 | Chat-template equality check landed (`5333467`). Durable states: a full checkpoint at update 0 must upload and download back before the first step, then a full resumable state every 250 updates; only the latest ~2.57 GB state is kept on W&B. Main training launched at 14:59 (`vm_main.sh`, `cu_limit=220`) after gates, on `NVIDIA A100-SXM4-40GB`. |
-| 2026-12-06 | Training left the GPU shortly after the step-21,500 save (see below). The snapshot was kept permanently. The owner accepted whatever CU total was needed to finish. Disk-cache guards and `cu_limit` 235 landed in `d4c471b`. A new A100 was assigned at 21:30; the run resumed at 21:44 from `ckpt-main:latest`. |
+| 2026-12-06 | Training left the GPU shortly after the step-21,500 save (see below). The snapshot was kept (until its deletion on 2026-12-07, below). The owner accepted whatever CU total was needed to finish. Disk-cache guards and `cu_limit` 235 landed in `d4c471b`. A new A100 was assigned at 21:30; the run resumed at 21:44 from `ckpt-main:latest`. |
 | 2026-12-07 | Update 25,000 completed; held-out eval `ce 1.4410`, `top1 0.6756`; `extra.cu_spent` 215.7. Sanity run `dw912drr` logged its tables and then crashed. The VM was stopped at 02:11–02:12. The next-fine-tune audit was written and committed as `docs/next-finetune.md` (`77bc26f`). |
 
 ## The first training run
 
 - **Hardware:** Colab `NVIDIA A100-SXM4-40GB`. Config: `configs/a100.yaml` (25,000 updates, 16 examples, LoRA learning rate \(10^{-5}\), `proj_fwd` \(10^{-4}\), warmup 100, gradient clip 0.5, seed 42, `save_every` 250).
 - **W&B:** training run `gz95rmve` (name `train-main-1c7e9fc` at the end); sanity run `dw912drr`.
-- **Checkpoints:** final `outputs/ckpts/step-25000/state.pt`. The last snapshot from the interrupted first segment, `outputs/keep/step-21500/state.pt`, is kept permanently and must not be deleted.
+- **Checkpoints:** final `outputs/ckpts/step-25000/state.pt`. The last snapshot from the interrupted first segment, `outputs/keep/step-21500/state.pt`, was kept until 2026-12-07, when the owner had it deleted along with the local step-24000–24750 states; step-25000 is the only state left, locally and as W&B `ckpt-main:step-25000`.
 
 Held-out masked-token CE (no \(1/t\) weighting) on the fixed \(t\) grid, from the in-training evals:
 
@@ -93,9 +93,9 @@ The run's logs report `causal_conv1d_fn` falling back to a reference PyTorch imp
 
 **Interruption after step 21,500, 2026-12-06.** `state.pt` for step 21,500 has mtime 12:00. The box keepalive still saw 31,710 MiB of GPU memory at 12:09, then 0 MiB from 12:15; the session itself disappeared at 14:46. The keepalive log does not record the process's own traceback, so the root cause of that exit is not asserted here. The same day, `d4c471b` stopped caching W&B artifacts on the VM disk, began wiping them after each committed upload, and refused to save a state with under 10 GB free; `cu_limit` was raised from 220 to 235. Resume attempts started at 15:01 and obtained a new A100 at 21:30.
 
-**Kept snapshot.** After the resume, the loss EMA looked much higher than the pre-interruption EMA of 0.93, because the Watch state is not stored in the checkpoint (loss EMA, warning counters, gradient-norm window and related monitors reset). The owner asked that the last snapshot not be deleted. `outputs/keep/step-21500/state.pt` is hard-linked and protected from prune.
+**Kept snapshot.** After the resume, the loss EMA looked much higher than the pre-interruption EMA of 0.93, because the Watch state is not stored in the checkpoint (loss EMA, warning counters, gradient-norm window and related monitors reset). The owner asked that the last snapshot not be deleted. `outputs/keep/step-21500/state.pt` was hard-linked and protected from prune; on 2026-12-07 the owner asked for it to be deleted, and it was.
 
-**Watch state and sanity crash.** Until the code change below, only `loss_ref`, `cu_spent` and `wandb_id` were saved in `extra`. After the resume at 21,500 the warning counters restart (232 loss spikes and 15 gradient spikes in the last 3,500 updates, against 1,255 and 107 before). The sanity run `dw912drr` reached W&B state `crashed` after 1,835 s, having already logged its tables. Cause, from `outputs/colab/finish.log`: `colab_ctl.py wait` raised `TimeoutExpired` on a status poll at 02:11:57, and its `finally` stopped the session, killing the sanity process, by its timing during the LoopCD sweep (no `loopcd/*` was logged, `sanity.json` is written last, and the tracker was never finished). No traceback from the sanity process itself was captured, so this is inferred from that log, the W&B keys and the timing. Fixed on 2026-12-07: `wait` retries failed polls and stops only a finished job, `sanity.json` is written before the sweep, and a failed sanity job marks its W&B run failed. The Watch state is now saved in `extra["watch"]` and restored on resume; the two kept states predate it and resume with fresh guards.
+**Watch state and sanity crash.** Until the code change below, only `loss_ref`, `cu_spent` and `wandb_id` were saved in `extra`. After the resume at 21,500 the warning counters restart (232 loss spikes and 15 gradient spikes in the last 3,500 updates, against 1,255 and 107 before). The sanity run `dw912drr` reached W&B state `crashed` after 1,835 s, having already logged its tables. Cause, from `outputs/colab/finish.log`: `colab_ctl.py wait` raised `TimeoutExpired` on a status poll at 02:11:57, and its `finally` stopped the session, killing the sanity process, by its timing during the LoopCD sweep (no `loopcd/*` was logged, `sanity.json` is written last, and the tracker was never finished). No traceback from the sanity process itself was captured, so this is inferred from that log, the W&B keys and the timing. Fixed on 2026-12-07: `wait` retries failed polls and stops only a finished job, `sanity.json` is written before the sweep, and a failed sanity job marks its W&B run failed. The Watch state is now saved in `extra["watch"]` and restored on resume; `step-25000` predates it and resumes with fresh guards.
 
 ## Evaluation findings
 
@@ -119,8 +119,9 @@ The bidirectional copy test used in sanity (clue versus no clue) cannot measure 
 | Implementation | `src/inkling_dlm/`, `configs/a100.yaml` |
 | A100 procedure | [RUNBOOK.md](RUNBOOK.md) |
 | Next fine-tune | [next-finetune.md](next-finetune.md) |
+| Round-2 notebook and configs | `notebooks/finetune.ipynb`, `configs/ft/` (not yet run on GPU) |
 | Final checkpoint | `outputs/ckpts/step-25000/state.pt` (not in git) |
-| Permanently kept snapshot | `outputs/keep/step-21500/state.pt` (not in git) |
+| Earlier snapshot | `outputs/keep/step-21500/state.pt`, deleted on 2026-12-07 at the owner's request |
 | Training / sanity W&B runs | `gz95rmve`, `dw912drr` |
 | Out-of-domain long-form notebook | `notebooks/keep.ipynb` (not yet run on GPU) |
 | Design guide (outside this repository) | *Inkling 2 Mini: AR → diffusion on a Colab A100* |
@@ -129,13 +130,13 @@ The bidirectional copy test used in sanity (clue versus no clue) cannot measure 
 
 Fine-tune further from `step-25000`, with the composite objective and evals in [next-finetune.md](next-finetune.md): distillation from the frozen tower at frontier positions, a less biased masking estimator, mixed masking patterns, and, later, sequence-level distillation from the parent's own answers. Zero-init extra residuals are discussed there; zero init is the right start, but a DenseNet-style path is not the first architectural change to make.
 
-No training or GPU eval starts without the owner's go. Applied on 2026-12-07 so the code matches how the run was done: `RunConfig` defaults equal `configs/a100.yaml`, the gates config uses the same 235 CU cap, the Watch state is checkpointed, the `causal_conv1d` path is installed best-effort and logged, `colab_ctl.py wait`/`pull` and the sanity job are hardened, and `notebooks/keep.ipynb` uses 8.88 CU/h. The changes proposed for the next stage (new masking, teacher logits, combined loss, new evals) are not applied in this repository yet. The out-of-domain notebook `notebooks/keep.ipynb` is likewise waiting on approval, at a cap of 8 CU on a uniquely named session.
+No training or GPU eval starts without the owner's go. Applied on 2026-12-07 so the code matches how the run was done: `RunConfig` defaults equal `configs/a100.yaml`, the gates config uses the same 235 CU cap, the Watch state is checkpointed, the `causal_conv1d` path is installed best-effort and logged, `colab_ctl.py wait`/`pull` and the sanity job are hardened, and `notebooks/keep.ipynb` uses 8.88 CU/h. The changes proposed for the next stage (new masking, teacher logits, combined loss, new evals, thresholded sampler, batched parent generation) were implemented on 2026-12-07 as opt-in options driven by `notebooks/finetune.ipynb` and `configs/ft/`; they are verified on CPU only and no stage has run on a GPU. The out-of-domain notebook `notebooks/keep.ipynb` is likewise waiting on approval, at a cap of 8 CU on a uniquely named session.
 
 ## Sources and limits
 
 - Repository at commit `77bc26f` and the configs, package, runbook and checks in it.
 - Colab ledger `outputs/colab/ledger.jsonl` and keepalive `outputs/colab/keepalive.log` (session assign, launch, stop, and GPU-memory samples).
-- Training log lines for update 25,000 and the final eval; checkpoint file size and mtime of `outputs/keep/step-21500/state.pt`.
+- Training log lines for update 25,000 and the final eval; checkpoint file size and mtime of `outputs/keep/step-21500/state.pt` (read before its deletion on 2026-12-07).
 - [next-finetune.md](next-finetune.md), which cites W&B history for `gz95rmve` and `dw912drr` and measurements from the checkpoint tensors.
 - The design and approval record summarised above (intent, LoopCD, GPU policy, durable checkpoints, the kept snapshot).
 

@@ -18,7 +18,7 @@ on a Colab A100*), which lives outside this repository. This repository is the i
 
 **Status (2026-12-07, Europe/Rome).** The first training run finished at 25,000 updates on a Colab A100 40 GB
 (W&B `gz95rmve`; held-out CE 1.441, top-1 0.676; 215.7 CU). The final checkpoint is `outputs/ckpts/step-25000`;
-`outputs/keep/step-21500` is kept permanently. The model is a working diffusion base, not yet a match for its
+it is the only state left (locally and as W&B `ckpt-main:step-25000`): `outputs/keep/step-21500` and the older checkpoints were deleted on 2026-12-07 at the owner's request. The model is a working diffusion base, not yet a match for its
 parent across blocks and in style. A history of the work and the intent behind it is in
 [docs/history.md](docs/history.md). The plan for the next fine-tune, from this checkpoint, is in
 [docs/next-finetune.md](docs/next-finetune.md). Further training still needs the owner's approval.
@@ -50,7 +50,9 @@ src/inkling_dlm/
   cli.py            python -m inkling_dlm {gates,train,sanity,loopcd,pipeline,data-stats}
 checks/             CPU verification suite (verify_*.py) on a tiny random Inkling
 notebooks/          inkling_dlm_a100.ipynb: gates, then (approved) training, then sanity; keep.ipynb: long out-of-domain prompts (not yet run)
+                    finetune.ipynb: round-2 fine-tune from step-25000 (docs/next-finetune.md), every stage behind an approval flag (not yet run)
 scripts/            colab_ctl.py: detached GPU jobs on Colab from a shell; build_notebook.py, vm_main.sh, keepalive.sh
+configs/ft/         round-2 configs: base.yaml, arms a/b1/b2/c/d/e, stages diag/v4/gen/main (overlays on configs/a100.yaml)
 docs/RUNBOOK.md     A100 runbook
 docs/history.md     intent and work so far, through the finished 25,000-update run
 docs/next-finetune.md  audit of step-25000 and the plan for the next fine-tune

@@ -6,7 +6,7 @@ runtime is stopped as soon as the work ends.
 
 **Status (2026-12-07, Europe/Rome).** The first main run has finished: 25,000 updates on a Colab A100 40 GB,
 W&B `gz95rmve`, final checkpoint `outputs/ckpts/step-25000`, held-out CE 1.441 / top-1 0.676, 215.7 CU.
-`outputs/keep/step-21500` is kept permanently. See [history.md](history.md). The procedure below is still how
+`outputs/keep/step-21500` and the older local checkpoints were deleted on 2026-12-07 at the owner's request; step-25000 (local and W&B `ckpt-main:step-25000`) is the only state left. See [history.md](history.md). The procedure below is still how
 to run gates, resume, or start a further fine-tune after approval. The next-fine-tune plan is
 [next-finetune.md](next-finetune.md).
 
@@ -184,7 +184,7 @@ VM's `gates.json` into the main run_dir; train refuses without passed gates, so 
 * Guards: three consecutive non-finite losses abort the run (the last uploaded state survives). The monitor's own state
   (loss EMA, best, divergence counter, warning counters, grad-norm window, slow-update baseline) is saved in each state's
   `extra["watch"]` and restored on resume ("guards restored from the state" in the log); states saved before this
-  (`step-21500`, `step-25000`) have no such key and resume with fresh guards.
+  (`step-25000`; also the since-deleted `step-21500`) have no such key and resume with fresh guards.
 * Short convolutions: the log's first `[conv]` line and the W&B config (`env.conv`) say whether `causal_conv1d`'s kernels
   or transformers' PyTorch reference run. The main run used the reference (the package was not installed). `push` and
   the notebook now install the package best-effort (15 min cap, never fatal); whether that is faster is not measured.
@@ -228,3 +228,26 @@ by guided held-out masked CE and top-1 on the same fixed masks as `heldout_ce`, 
 the 8 code prompts at `loopcd_gen_steps` (16) steps per block (parse rate, tokens, seconds). W&B: `loopcd/sweep`
 table, `loopcd/ce` bar chart, summary `loopcd/<spec>/{ce,top1,parse_rate}` and `loopcd/best_*`; rows in
 `sanity.json["loopcd"]` (or `loopcd.json`). `loopcd_sweep=[]` skips it; `loopcd_gen_steps=0` skips the samples.
+
+## 6. Round 2: fine-tune from `step-25000` (`notebooks/finetune.ipynb`)
+
+Plan: [next-finetune.md](next-finetune.md) (§6, with the §6.9 revisions). Built by `scripts/build_finetune.py`; checked by
+`checks/verify_finetune.py` and `checks/verify_finetune_notebook.py`. The original notebook and `configs/a100.yaml` are
+unchanged: every round-2 feature is a `RunConfig` field that defaults to off.
+
+Stages, each behind its own flag in the notebook (all `False` by default), each with its own `cu_limit`:
+
+| Flag | Job | Config | Cap |
+|---|---|---|---|
+| `DIAG_APPROVED` | `diag`: parent-generation pilot, lite V1–V3 of `step-25000`, C3 tau sweep | `configs/ft/diag.yaml` | 6 CU |
+| `BASELINE_APPROVED` | `v4 --tag base`: batched parent references (cached) + DLM at NFE 32/16/8 | `configs/ft/v4.yaml` | per config |
+| `DATA_APPROVED` | `gen`: 50k parent rows, only if the pilot said go (`FORCE_LAD` lets pilots run on LAD without it) | `configs/ft/gen.yaml` | 40 CU |
+| `PILOTS_APPROVED` | `finetune` per arm in `PILOT_ARMS`, then `pick` | `configs/ft/base.yaml` + `configs/ft/<arm>.yaml` | 12 CU each |
+| `MAIN_APPROVED` | `finetune` of the winner, 10k updates, then `v4` + final gate | `+ configs/ft/main.yaml` | 130 CU |
+
+CLI: `python -m inkling_dlm <diag|v4|gen|finetune|pick> --config A --config B ... --approved` (configs merge left to
+right; a config may also name a `base:`). Every arm writes its own `ckpt-ft-<arm>` W&B artifact (state, Watch, guards,
+schedule), resumes from it, and refuses the name `main` so the round-1 `ckpt-main` versions are never pruned.
+Lite evals run every 500 updates (guards G3–G6); G1/G2 come from the Watch; G7 is `cu_limit`. The last cell unassigns
+the runtime when `STOP_WHEN_DONE` is true.
+
