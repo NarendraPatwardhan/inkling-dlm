@@ -89,6 +89,49 @@ class RunConfig:
     loopcd_sweep: list = field(default_factory=_grid)   # post-training eval grid ([] skips it)
     loopcd_micro: int = 16                # canvases per guided forward (full fp32 logits are kept, no grad)
     loopcd_gen_steps: int = 16            # sampler steps per block in the sweep's generation pass (0 skips it)
+    # Round-2 fine-tune (docs/next-finetune.md; configs/ft/*.yaml; notebooks/finetune.ipynb). Every default is off:
+    # with these defaults the first run's objective, sampler, model and data are unchanged.
+    objective: str = "byod"               # byod: data.collate + loss.block_loss | composite: masking + loss (§6.2)
+    t_min: float = 0.05                   # B1: t ~ U[t_min, 1], canvas weight min(1/t, 1/t_min) on iid canvases
+    mask_mix: list = field(default_factory=lambda: [1.0, 0.0, 0.0])   # canvas modes iid / position-dependent / semi-AR
+    pos_half_life: float = 0.1            # D1: half-life lambda as a fraction of the block (beta = ln2 / (lambda S))
+    block0_full: float = 0.0              # P(block-0 canvas forced fully masked): the A3 no-go fallback (Corollary 4)
+    comp_frac: float = 0.0                # B2: fraction of canvases that also get their complementary mask
+    kd_frontier: float = 0.0              # A1 weight lambda_F (answer frontier slots; 0 = off)
+    kd_prefix: float = 0.0                # A2 weight lambda_P (other masked answer slots; 0 = off)
+    kd_topk: int = 64                     # teacher top-k (+ one tail bucket)
+    kd_norm: str = "frontier"             # A1 denominator: frontier (N_F) | tok (N_tok, per-token parity)
+    kd_grad_every: int = 0                # every n updates: A1's own gradient norm on the first micro-batch (0 = never)
+    mask_embed: bool = False              # canvas-only zero-init MASK embedding delta (2,304 params)
+    lora_k_r: int = 0                     # k_proj LoRA rank (zero-init B; 0 = no k_proj adapter)
+    lr_new: float = 1e-4                  # learning rate of new zero-init parameters (MASK delta, k_proj LoRA)
+    init_from: str | None = None          # state directory whose trainable tensors start a fresh run (step-25000)
+    init_artifact: str | None = None      # W&B artifact holding init_from's state.pt (fetched when the path is absent)
+    fresh_schedule: bool = False          # new AdamW + warmup, cosine to `lr_floor` x peak (not to 0)
+    lr_floor: float = 0.1
+    progress_by: int = 2000               # guard G2's update (first run: 2000; round 2: 1500)
+    data_mix: str = "lad"                 # lad | parent: parent-regenerated rows mixed with LAD rows (A3)
+    parent_data: str | None = None        # directory of parent-generated shards (parentgen.py)
+    parent_frac: float = 0.5              # share of parent rows in the mix
+    long_len: int = 256                   # rows longer than this go into updates of long_per_update examples
+    long_per_update: int = 8
+    oversample_long: int = 1              # F1: repeat rows with >= 4 answer blocks this many times
+    lite_every: int = 0                   # lite evals (V1-V3) every n updates with guards G3-G5 (0 = off)
+    lite_groups: int = 8                  # held-out groups per lite eval
+    guard_ref: str | None = None          # baseline lite eval of step-25000 (diag.json), for G3 and G5
+    sampler_tau: float | None = None      # C3 confidence threshold for V4 sampling (None: fixed-k)
+    sampler_remask: float | None = None
+    tau_grid: list = field(default_factory=lambda: [0.5, 0.7, 0.8, 0.9, 0.95])
+    tau_nfe: list = field(default_factory=lambda: [16, 8])
+    gen_batch: int = 16                   # batched parent generation (A3 pilot, V4 references)
+    gen_max_new: int = 512
+    gen_cu: float = 3.0                   # cap of the throughput pilot
+    gen_rows: int = 50_000                # A3 dataset size
+    gen_go_cu: float = 40.0               # go if gen_rows would cost at most this
+    gen_lad_prompts: int = 512
+    gen_ood_prompts: int = 512
+    ood_repo: str = "databricks/databricks-dolly-15k"
+    ood_revision: str = "bdd27f4d94b9c1f951818a7da7fd7aeea5dbff1a"
     # tracking (the key comes from WANDB_API_KEY or wandb_key_file, never from this config)
     wandb_entity: str = "narendra-patwardhan-independent"
     wandb_project: str = "inkling-dlm"
@@ -122,10 +165,18 @@ def _coerce(f: dataclasses.Field, raw: str):
     return raw
 
 
-def load_config(path: str | Path | None = None, overrides: list[str] | None = None) -> RunConfig:
+def _read(path: Path) -> dict[str, Any]:
+    """A YAML file; an optional `base:` (a path relative to it) is read first and overridden by this file."""
+    d = yaml.safe_load(Path(path).read_text()) or {}
+    base = d.pop("base", None)
+    return (_read(Path(path).parent / base) if base else {}) | d
+
+
+def load_config(path: str | Path | list | None = None, overrides: list[str] | None = None) -> RunConfig:
+    """path: one YAML file or a list (later files override earlier ones), then `key=value` overrides."""
     data: dict[str, Any] = {}
-    if path:
-        data = yaml.safe_load(Path(path).read_text()) or {}
+    for p in ([path] if isinstance(path, (str, Path)) else path or []):
+        data |= _read(Path(p))
     known = {f.name: f for f in fields(RunConfig)}
     unknown = set(data) - set(known)
     if unknown:

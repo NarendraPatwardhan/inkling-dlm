@@ -85,3 +85,24 @@ def load_state(cfg, pm, opt=None, sched=None, path: str | Path | None = None) ->
         if r.get("cuda") is not None and torch.cuda.is_available():
             torch.cuda.set_rng_state_all(r["cuda"])
     return {k: v for k, v in st.items() if k not in ("trainable", "opt", "sched", "rng")} | {"path": str(path)}
+
+
+def load_weights(pm, path, new: list | None = None) -> dict:
+    """Start a fresh run from a state's trainable tensors only (no optimizer, scheduler or RNG): round 2 starts from
+    step-25000 with a new AdamW and schedule (docs/next-finetune.md §6.1). Tensors of `new` (zero-init parameters added
+    since: MASK delta, k_proj LoRA) may be absent from the state and keep their initialisation; any other mismatch
+    raises. Returns {"step", "path", "loaded", "kept_init"}."""
+    st = torch.load(Path(path) / "state.pt", map_location="cpu", weights_only=False)
+    params = dict(pm.named_parameters())
+    new_ids = {id(p) for p in (new or [])}
+    missing = [n for n in st["trainable"] if n not in params]
+    if missing:
+        raise KeyError(f"state has tensors absent from the model: {missing[:3]}")
+    absent = [n for n, p in params.items() if p.requires_grad and n not in st["trainable"]]
+    bad = [n for n in absent if id(params[n]) not in new_ids]
+    if bad:
+        raise KeyError(f"model has trainable tensors absent from the state: {bad[:3]}")
+    with torch.no_grad():
+        for n, v in st["trainable"].items():
+            params[n].copy_(v.to(params[n].device, params[n].dtype))
+    return {"step": st["step"], "path": str(path), "loaded": len(st["trainable"]), "kept_init": absent}

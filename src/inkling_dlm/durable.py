@@ -146,3 +146,66 @@ class Sink:
                     a.delete(delete_aliases=True)
                 except Exception as e:
                     print(f"[durable] could not delete {a.name}: {type(e).__name__}", flush=True)
+
+
+def fetch(cfg, name: str, dest, check_sha: bool = True) -> Path:
+    """Download artifact `name` (e.g. "ckpt-main:step-25000") into dest; checkpoint artifacts are verified against
+    their recorded sha256. Returns dest. Used for the round-2 starting state and for result/data artifacts."""
+    from .tracking import load_wandb_key
+    load_wandb_key(cfg)
+    art = _api(cfg).artifact(_path(cfg, name))
+    dest = Path(dest)
+    part = dest.with_name(dest.name + ".partial")
+    shutil.rmtree(part, ignore_errors=True)
+    art.download(root=str(part), skip_cache=True)
+    wipe_cache()
+    if check_sha and "sha256" in (art.metadata or {}) and _sha(part / "state.pt") != art.metadata["sha256"]:
+        raise RuntimeError(f"downloaded {art.name} does not match its recorded sha256")
+    shutil.rmtree(dest, ignore_errors=True)
+    part.rename(dest)
+    print(f"[durable] fetched {art.name} into {dest}", flush=True)
+    return dest
+
+
+def put(tracker, name: str, files, kind: str = "result", metadata: dict | None = None):
+    """Upload files (diag.json, V4 references, parent-data shards) as a new version of artifact `name`; files already
+    uploaded in an earlier version are deduplicated by W&B. Returns the logged artifact (`.wait()` to block)."""
+    import wandb
+    art = wandb.Artifact(name, type=kind, metadata=metadata or {})
+    for f in files:
+        art.add_file(str(f))
+    return tracker.run.log_artifact(art, aliases=["latest"])
+
+
+def fetch_init(cfg) -> Path | None:
+    """cfg.init_from as a local state directory: used as is when it holds state.pt, else fetched from
+    cfg.init_artifact. None when no starting state is configured."""
+    if not cfg.init_from:
+        return None
+    p = Path(cfg.init_from)
+    if (p / "state.pt").exists():
+        return p
+    if not cfg.init_artifact:
+        raise FileNotFoundError(f"{p}/state.pt is absent and no init_artifact is configured")
+    return fetch(cfg, cfg.init_artifact, p)
+
+
+def ensure(cfg, path, name: str) -> bool:
+    """Make `path` exist on a fresh VM: when absent, download artifact `name` (a stage result uploaded by an earlier
+    session) and move its files that are missing locally into path's directory. Returns whether `path` exists."""
+    path = Path(path)
+    if path.exists():
+        return True
+    if cfg.wandb_mode != "online":
+        return False
+    tmp = path.parent / f".fetch-{name.replace(':', '-')}"
+    try:
+        fetch(cfg, name, tmp, check_sha=False)
+    except Exception as e:
+        print(f"[durable] {name} not available ({type(e).__name__}); {path} stays absent", flush=True)
+        return False
+    for f in tmp.iterdir():
+        if not (path.parent / f.name).exists():
+            f.rename(path.parent / f.name)
+    shutil.rmtree(tmp, ignore_errors=True)
+    return path.exists()

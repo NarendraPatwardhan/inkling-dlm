@@ -1,7 +1,10 @@
 """Command line: `python -m inkling_dlm <job> --config configs/a100.yaml [key=value ...]`.
 
 Jobs: gates | train | sanity | loopcd (sweep only, on a saved state) | pipeline (gates -> train -> sanity) | data-stats.
-Real training refuses to start unless the gates passed for this run_dir and `--approved` is given."""
+Real training refuses to start unless the gates passed for this run_dir and `--approved` is given.
+
+Round 2 (docs/next-finetune.md, notebooks/finetune.ipynb; `--config` may repeat, later files win):
+diag | v4 | gen | finetune | pick. Every GPU job needs `--approved`; finetune also passes its own memory probe."""
 from __future__ import annotations
 
 import argparse
@@ -109,14 +112,98 @@ def job_data_stats(cfg) -> dict:
     return st
 
 
+def _approved(cfg, approved, what):
+    if not cfg.tiny and not approved:
+        raise SystemExit(f"refusing to run {what}: it spends GPU time and needs the owner's approval (--approved)")
+
+
+def job_diag(cfg, approved, bundle=None) -> dict:
+    from .stages import run_diag
+    _approved(cfg, approved, "the diagnostic session")
+    bundle = bundle or _bundle(cfg)
+    tr = _tracker(cfg, "diag")
+    try:
+        out = run_diag(cfg, bundle, tr)
+    except BaseException:
+        tr.finish(exit_code=1)
+        raise
+    tr.finish()
+    return out
+
+
+def job_v4(cfg, approved, state=None, baseline=None, bundle=None) -> dict:
+    from .stages import run_v4
+    _approved(cfg, approved, "V4")
+    bundle = bundle or _bundle(cfg)
+    tr = _tracker(cfg, "v4")
+    try:
+        out = run_v4(cfg, bundle, tr, state, baseline)
+    except BaseException:
+        tr.finish(exit_code=1)
+        raise
+    tr.finish()
+    return out
+
+
+def job_gen(cfg, approved, bundle=None) -> dict:
+    from .stages import run_gen
+    _approved(cfg, approved, "parent-data generation")
+    bundle = bundle or _bundle(cfg)
+    tr = _tracker(cfg, "gen")
+    try:
+        out = run_gen(cfg, bundle, tr)
+    except BaseException:
+        tr.finish(exit_code=1)
+        raise
+    tr.finish(exit_code=0 if out["complete"] else 1)
+    return out
+
+
+def job_finetune(cfg, approved, bundle=None) -> dict:
+    from .finetune import ft_data, mem_probe, run_finetune
+    _approved(cfg, approved, "a fine-tune")
+    bundle = bundle or _bundle(cfg)
+    data, dinfo = ft_data(cfg, bundle.tok)
+    if not cfg.tiny:
+        p = Path(cfg.run_dir) / "ftgates.json"
+        g = json.loads(p.read_text()) if p.exists() else None
+        if not (g and g.get("passed")):
+            g = mem_probe(cfg, bundle, data)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(g, indent=1))
+            if not g["passed"]:
+                raise SystemExit("refusing to fine-tune: no memory setting fits this arm's heaviest update")
+        cfg.grad_ckpt, cfg.micro_blocks = g["setting"]["grad_ckpt"], g["setting"]["micro_blocks"]
+    return run_finetune(cfg, bundle, lambda rid: _tracker(cfg, "finetune", rid), data=data)
+
+
+def job_pick(pilots_root, diag_json, parent_active: bool) -> dict:
+    from .stages import final_lite, pick
+    root = Path(pilots_root)
+    base = json.loads(Path(diag_json).read_text()).get("lite") if Path(diag_json).exists() else None
+    arms = {a: final_lite(root / f"ft-{a}") for a in ("a", "b1", "b2", "c", "d", "e")}
+    out = pick(arms, base, parent_active)
+    (root / "pick.json").write_text(json.dumps(out, indent=1))
+    print(json.dumps(out, indent=1))
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="inkling-dlm")
-    ap.add_argument("job", choices=["gates", "train", "sanity", "loopcd", "pipeline", "data-stats"])
-    ap.add_argument("--config", default=None)
-    ap.add_argument("--approved", action="store_true", help="the owner approved the main training run")
-    ap.add_argument("--state", default=None, help="state directory for sanity/loopcd (default: newest)")
+    ap.add_argument("job", choices=["gates", "train", "sanity", "loopcd", "pipeline", "data-stats",
+                                    "diag", "v4", "gen", "finetune", "pick"])
+    ap.add_argument("--config", action="append", default=None, help="YAML config (repeatable; later files win)")
+    ap.add_argument("--approved", action="store_true", help="the owner approved this GPU job")
+    ap.add_argument("--state", default=None, help="state directory for sanity/loopcd/v4 (default: newest / init)")
+    ap.add_argument("--baseline", default=None, help="v4: the baseline's v4 json, for the final gate")
+    ap.add_argument("--pilots", default="/content/runs", help="pick: directory holding ft-<arm> run dirs")
+    ap.add_argument("--diag", default="/content/runs/diag/diag.json", help="pick: the diagnostic session's result")
+    ap.add_argument("--parent-active", action="store_true", help="pick: A3 data is in use (rank V1 on parent data)")
     ap.add_argument("overrides", nargs="*", help="key=value config overrides")
     a = ap.parse_args(argv)
+    if a.job == "pick":
+        job_pick(a.pilots, a.diag, a.parent_active)
+        return
     cfg = load_config(a.config, a.overrides)
     if a.job == "gates":
         sys.exit(0 if job_gates(cfg)["passed"] else 1)
@@ -128,6 +215,14 @@ def main(argv=None):
         job_loopcd(cfg, a.state)
     elif a.job == "data-stats":
         job_data_stats(cfg)
+    elif a.job == "diag":
+        job_diag(cfg, a.approved)
+    elif a.job == "v4":
+        job_v4(cfg, a.approved, a.state, a.baseline)
+    elif a.job == "gen":
+        sys.exit(0 if job_gen(cfg, a.approved)["complete"] else 1)
+    elif a.job == "finetune":
+        job_finetune(cfg, a.approved)
     elif a.job == "pipeline":
         bundle = _bundle(cfg)
         if not job_gates(cfg, bundle)["passed"]:
