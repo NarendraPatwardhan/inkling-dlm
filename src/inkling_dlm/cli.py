@@ -177,13 +177,35 @@ def job_finetune(cfg, approved, bundle=None) -> dict:
     return run_finetune(cfg, bundle, lambda rid: _tracker(cfg, "finetune", rid), data=data)
 
 
+def _local_root(given, *need):
+    """Prefer the path that already holds the needed files; fall back to the local keep dir, then the given path."""
+    from .durable import keep_dir
+    cands = [Path(given), keep_dir()]
+    for c in cands:
+        if all((c / n).exists() for n in need):
+            return c
+    for c in cands:
+        if any((c / n).exists() for n in need):
+            return c
+    return Path(given)
+
+
 def job_pick(pilots_root, diag_json, parent_active: bool) -> dict:
+    from .durable import keep_dir, keep_files
     from .stages import final_lite, pick
-    root = Path(pilots_root)
-    base = json.loads(Path(diag_json).read_text()).get("lite") if Path(diag_json).exists() else None
+    root = _local_root(pilots_root, "ft-a", "ft-b1", "ft-b2", "ft-c", "ft-d", "ft-e")
+    dpath = Path(diag_json)
+    if not dpath.exists():
+        dpath = keep_dir() / "diag" / "diag.json"
+    base = json.loads(dpath.read_text()).get("lite") if dpath.exists() else None
     arms = {a: final_lite(root / f"ft-{a}") for a in ("a", "b1", "b2", "c", "d", "e")}
     out = pick(arms, base, parent_active)
-    (root / "pick.json").write_text(json.dumps(out, indent=1))
+    from .checkpoint import ROOT
+    incoming = ROOT / "outputs" / ".incoming" / "pick"
+    incoming.mkdir(parents=True, exist_ok=True)
+    tmp = incoming / "pick.json"
+    tmp.write_text(json.dumps(out, indent=1))
+    keep_files("pick", [tmp])
     print(json.dumps(out, indent=1))
     return out
 
@@ -196,8 +218,8 @@ def main(argv=None):
     ap.add_argument("--approved", action="store_true", help="the owner approved this GPU job")
     ap.add_argument("--state", default=None, help="state directory for sanity/loopcd/v4 (default: newest / init)")
     ap.add_argument("--baseline", default=None, help="v4: the baseline's v4 json, for the final gate")
-    ap.add_argument("--pilots", default="/content/runs", help="pick: directory holding ft-<arm> run dirs")
-    ap.add_argument("--diag", default="/content/runs/diag/diag.json", help="pick: the diagnostic session's result")
+    ap.add_argument("--pilots", default="/content/runs", help="pick: directory holding ft-<arm> run dirs (falls back to outputs/ft)")
+    ap.add_argument("--diag", default="/content/runs/diag/diag.json", help="pick: the diagnostic session's result (falls back to outputs/ft/diag/diag.json)")
     ap.add_argument("--parent-active", action="store_true", help="pick: A3 data is in use (rank V1 on parent data)")
     ap.add_argument("overrides", nargs="*", help="key=value config overrides")
     a = ap.parse_args(argv)

@@ -23,10 +23,10 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .checkpoint import guard, load_state, load_weights, save_state
+from .checkpoint import completed_states, guard, load_state, load_weights, save_state, save_weights
 from .cost import projection
 from .data import batch_order, collate, data_stats, load_training_examples
-from .durable import Sink, fetch_init, restore, wipe_cache
+from .durable import Sink, fetch_init, finalize_run, keep_files, restore, wipe_cache
 from .loss import ce_term, denominators
 from .masking import collate_ft, frontier_mask
 from .train import (Aborted, NonFinite, Watch, apply_memory_setting, grad_norm, peak_mem_gb, peak_reserved_gb,
@@ -250,9 +250,11 @@ def lite_sets(cfg, tok):
     """{"lad": groups, "parent": groups} for lite evals; parent rows from the diagnostic pilot (pilot.jsonl)."""
     from .suite import lite_groups, parent_groups
     sets = {"lad": lite_groups(cfg, tok)}
-    pj = Path(cfg.run_dir).parent / "diag" / "pilot.jsonl"
+    from .durable import keep_dir
+    candidates = [Path(cfg.run_dir).parent / "diag" / "pilot.jsonl", keep_dir(cfg) / "diag" / "pilot.jsonl"]
     if cfg.guard_ref:
-        pj = Path(cfg.guard_ref).parent / "pilot.jsonl"
+        candidates.insert(0, Path(cfg.guard_ref).parent / "pilot.jsonl")
+    pj = next((p for p in candidates if p.exists()), candidates[0])
     if pj.exists():
         from .parentgen import read_jsonl
         g = parent_groups(cfg, tok, read_jsonl(pj), cfg.lite_groups)
@@ -353,10 +355,29 @@ def run_finetune(cfg, bundle, tracker_factory, data=None) -> dict:
                                  "init": (init or {}).get("path") or prev.get("init")})
         return sink.push(path, step) if sink else None
 
+    def finish_keep(step, aborted=False):
+        """Weights-only artifact (and, for the main run, the last full state) plus a local copy under outputs/ft."""
+        extra = {"wandb_id": tracker.id, "cu_spent": cu(), "aborted": aborted}
+        wdir = save_weights(pm, Path(cfg.run_dir) / "weights", step, cfg, extra)
+        latest = completed_states(cfg.run_dir)
+        is_main = str(cfg.name).endswith("main") or str(cfg.name) == "ft-main"
+        done = aborted or step >= cfg.updates
+        if not (done and cfg.stop_after is None):
+            return
+        if tracker and sink:
+            finalize_run(cfg, tracker, wdir, step,
+                         state_dir=latest[-1] if latest else None, is_main=is_main)
+        files = [wdir / "weights.pt", wdir / "meta.json", *Path(cfg.run_dir).glob("lite-*.json"),
+                 Path(cfg.run_dir) / "ftgates.json"]
+        if is_main and latest:
+            files.append(latest[-1] / "state.pt")
+        keep_files(str(cfg.name), files, cfg)
+
     def abort(step, why):
         save(step)
         print(f"[ft] ABORT at update {step}: {why}", flush=True)
         tracker.summary({"abort": why, "abort_update": step} | watch.metrics())
+        finish_keep(step, aborted=True)
         tracker.finish(exit_code=1)
         if sink:
             sink.prune()
@@ -449,6 +470,7 @@ def run_finetune(cfg, bundle, tracker_factory, data=None) -> dict:
         if stop_now:
             break
     tracker.summary({"final_update": step} | {f"final/{k}": v for k, v in last.items()})
+    finish_keep(step)
     tracker.finish()
     if sink:
         sink.prune()

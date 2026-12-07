@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from .checkpoint import completed_states, guard, load_weights, rename
+from .durable import keep_dir, keep_files
 
 
 def _save(path: Path, d: dict):
@@ -35,6 +36,10 @@ def _upload(tracker, name, files, wait=True):
     a = put(tracker, name, [f for f in files if Path(f).exists()])
     if wait:
         a.wait(timeout=1800)
+
+
+def _keep(cfg, subdir, *files):
+    keep_files(subdir, [f for f in files if f is not None], cfg)
 
 
 def _start(cfg, bundle):
@@ -96,6 +101,7 @@ def run_diag(cfg, bundle, tracker) -> dict:
     if tracker:
         tracker.summary({"diag/cu_spent": d["cu_spent"], "diag/gen_go": d["pilot"]["go"],
                          "diag/gen_projected_cu": d["pilot"]["projected_cu"]})
+    _keep(cfg, "diag", path, pj)
     return d
 
 
@@ -107,10 +113,17 @@ def run_v4(cfg, bundle, tracker, state=None, baseline=None) -> dict:
     from .durable import ensure
     out_dir = Path(cfg.run_dir)
     refs_path = out_dir / "refs.json"
+    kept_refs = keep_dir(cfg) / "v4" / "refs.json"
+    if not refs_path.exists() and kept_refs.exists():
+        refs_path = kept_refs
     if not cfg.tiny:
         ensure(cfg, refs_path, "v4refs:latest")
         if baseline:
             ensure(cfg, baseline, f"{Path(baseline).stem}:latest")
+        if not Path(baseline or "").exists() and baseline:
+            kb = keep_dir(cfg) / "v4" / Path(baseline).name
+            if kb.exists():
+                baseline = kb
     refs = _load(refs_path).get("refs")
     if refs is None:
         print("[v4] batched parent references", flush=True)
@@ -118,8 +131,13 @@ def run_v4(cfg, bundle, tracker, state=None, baseline=None) -> dict:
         _save(refs_path, {"refs": refs})
         _upload(tracker, "v4refs", [refs_path])
     if state:
-        load_state(cfg, bundle.pm, path=state)
-        tag = Path(state).name
+        st = Path(state)
+        if st.is_file() or (st / "weights.pt").exists():
+            load_weights(bundle.pm, st)
+            tag = st.stem if st.is_file() else st.name
+        else:
+            load_state(cfg, bundle.pm, path=state)
+            tag = st.name
     else:
         tag = Path((_start(cfg, bundle) or {}).get("path") or "init").name
     res = v4(bundle.pm, bundle.tok, cfg, refs, tau=cfg.sampler_tau, remask=cfg.sampler_remask)
@@ -132,6 +150,7 @@ def run_v4(cfg, bundle, tracker, state=None, baseline=None) -> dict:
     _upload(tracker, f"v4-{tag}", [path])
     if tracker:
         tracker.summary({f"v4/{k}": v for k, v in res["summary"].items() if not isinstance(v, list)})
+    _keep(cfg, "v4", refs_path, path, Path(baseline) if baseline else None)
     return res
 
 
@@ -148,7 +167,9 @@ def run_gen(cfg, bundle, tracker) -> dict:
     res = generate_rows(cfg, bundle, out, tracker, on_shard=lambda p: _upload(
         tracker, "pgen", sorted(out.glob("shard-*.jsonl")), wait=False), cu_cap=cfg.cu_limit)
     _save(out / "manifest.json", res | {"gen_rows": cfg.gen_rows, "seed": cfg.seed, "maxlen": cfg.maxlen})
-    _upload(tracker, "pgen", sorted(out.glob("shard-*.jsonl")) + [out / "manifest.json"])
+    shards = sorted(out.glob("shard-*.jsonl")) + [out / "manifest.json"]
+    _upload(tracker, "pgen", shards)
+    _keep(cfg, "gen", *shards)
     return res
 
 
