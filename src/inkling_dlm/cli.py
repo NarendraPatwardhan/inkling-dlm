@@ -18,7 +18,9 @@ from .config import load_config
 
 
 def _bundle(cfg):
+    from .conv import log_conv_path
     from .model import build
+    log_conv_path()
     return build(cfg)
 
 
@@ -71,7 +73,11 @@ def job_sanity(cfg, state=None, bundle=None) -> dict:
     from .sanity import run_sanity
     bundle = bundle or _bundle(cfg)
     tr = _tracker(cfg, "sanity")
-    out = run_sanity(cfg, bundle, tr, state_path=state)
+    try:
+        out = run_sanity(cfg, bundle, tr, state_path=state)
+    except BaseException:                                    # a killed or crashed run is marked failed, not left running
+        tr.finish(exit_code=1)
+        raise
     tr.finish()
     return out
 

@@ -41,6 +41,9 @@ def env_info() -> dict:
     import peft
     d = dict(python=platform.python_version(), torch=torch.__version__, transformers=transformers.__version__,
              peft=peft.__version__, cuda=torch.version.cuda)
+    from .conv import conv_path
+    cp = conv_path()
+    d.update(conv=cp["path"], causal_conv1d=cp["version"])
     if torch.cuda.is_available():
         d.update(gpu=torch.cuda.get_device_name(0), capability=".".join(map(str, torch.cuda.get_device_capability())))
     return d

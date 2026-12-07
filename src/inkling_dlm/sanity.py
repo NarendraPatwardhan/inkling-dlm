@@ -176,9 +176,11 @@ def run_sanity(cfg, bundle, tracker, state_path=None, groups=None, prompts=CODE_
             "s_ar", "s_nfe32", "s_nfe16"]
     tracker.table("sanity/samples", cols, [[r[c] for c in cols] for r in rows])
     out = dict(state=st["path"], step=st["step"], init=init, final=final | {"samples": rows})
+    Path(cfg.run_dir).mkdir(parents=True, exist_ok=True)
+    path = Path(cfg.run_dir) / "sanity.json"
+    path.write_text(json.dumps(out, indent=1))               # everything above is kept even if the sweep below is cut off
     if cfg.loopcd_sweep:
         out["loopcd"] = loopcd_sweep(pm, tok, cfg, groups, prompts)
         log_loopcd(tracker, out["loopcd"])
-    Path(cfg.run_dir).mkdir(parents=True, exist_ok=True)
-    (Path(cfg.run_dir) / "sanity.json").write_text(json.dumps(out, indent=1))
+        path.write_text(json.dumps(out, indent=1))
     return out

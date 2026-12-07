@@ -232,6 +232,10 @@ r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", *
 print("unsloth", [p.rsplit("@", 1)[-1][:9] for p in pins], "->", r.returncode)
 raise SystemExit(r.returncode)
 PY
+step "causal-conv1d (optional fused kernels; on failure the PyTorch reference path is used)"
+{{ python -m pip install -q packaging ninja && timeout 900 python -m pip install -q --no-build-isolation --no-deps "causal-conv1d>=1.5"; }} \
+  || echo "causal-conv1d unavailable -> PyTorch reference path"
+python -c "from inkling_dlm.conv import log_conv_path; log_conv_path()"
 step "import check"
 python -c "import torch, transformers, peft, triton; print(torch.__version__, transformers.__version__, peft.__version__, triton.__version__)"
 python -c "import inkling_dlm.quant as q; print(q.IMPL)"
@@ -372,10 +376,12 @@ def _state(out: str):
 
 def cmd_pull(a=None):
     OUT.mkdir(parents=True, exist_ok=True)
-    for remote, local in [(f"{JOB}/run.log", "run.log"), (f"{JOB}/run.exit", "run.exit")]:
-        colab("download", "-s", SID, remote, str(OUT / local), timeout=180)
-    for rd in ("/content/inkling-dlm/runs/gates", "/content/runs/main", "/content/drive/MyDrive/inkling-dlm/runs/main"):
-        for f in ("gates.json", "sanity.json"):
+    for name in ("run.log", "run.exit", "sanity.log", "sanity.exit", "train.exit"):     # the last three: vm_main.sh only
+        colab("download", "-s", SID, f"{JOB}/{name}", str(OUT / name), timeout=180, capture=True)
+    # run directories on the VM disk (configs/a100-gates.yaml, configs/a100.yaml). States are not pulled: they are
+    # W&B artifacts (ckpt-main); there is no Drive mount.
+    for rd in ("/content/inkling-dlm/runs/gates", "/content/runs/main"):
+        for f in ("gates.json", "sanity.json", "loopcd.json"):
             colab("download", "-s", SID, f"{rd}/{f}", str(OUT / f"{Path(rd).name}-{f}"), timeout=120,
                   capture=True)
     print(f"pulled -> {OUT}", flush=True)
@@ -389,21 +395,44 @@ def cmd_stop(a=None):
     ledger("stop", balance=b)
 
 
+POLL_FAILS = 10                                  # consecutive failed status polls before wait gives up
+
+
 def cmd_wait(a):
+    """Poll until the job is over, then pull its files and (unless --keep) stop the session. The session is stopped
+    only when the job is confirmed over or the wait deadline (the CU cap) passed: one slow or failed status poll
+    killed the VM mid-sweep once (2026-12-07 02:11), so a poll error is retried, and if the poll keeps failing the
+    session is left running (`colab_ctl.py stop` ends it)."""
     t0 = time.time()
+    over, fails = False, 0
     try:
         while True:
-            st = _state(cmd_status())
+            try:
+                st = _state(cmd_status())
+                fails = 0
+            except (RuntimeError, subprocess.TimeoutExpired) as e:
+                fails += 1
+                print(f"status poll failed ({fails}/{POLL_FAILS}): {str(e)[-300:]}", flush=True)
+                if fails >= POLL_FAILS:
+                    raise
+                st = None
             if st in ("EXITED", "DEAD"):
+                over = True
                 break
             if time.time() - t0 > getattr(a, "deadline_s", a.max_hours * 3600):
                 print("max wait reached", flush=True)
+                over = True
                 break
             time.sleep(a.poll)
-        cmd_pull()
+        try:
+            cmd_pull()
+        except (RuntimeError, subprocess.TimeoutExpired) as e:        # the logs and results are also in W&B
+            print(f"pull failed: {str(e)[-300:]}", flush=True)
     finally:
-        if not a.keep:
+        if over and not a.keep:
             cmd_stop()
+        elif not over:
+            print(f"job not confirmed over: session {SID} left running (python scripts/colab_ctl.py stop)", flush=True)
 
 
 def cmd_gates(a):

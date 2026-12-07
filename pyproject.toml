@@ -28,6 +28,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "nbformat>=5"]
+# fused short-convolution kernels (CUDA, built or fetched per torch/CUDA; install with --no-build-isolation after torch).
+# Optional: without it transformers uses its PyTorch reference, and every job logs which one is active (conv.py).
+fast = ["causal-conv1d>=1.5"]
 
 [project.scripts]
 inkling-dlm = "inkling_dlm.cli:main"
