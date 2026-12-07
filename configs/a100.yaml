@@ -20,7 +20,7 @@ maxlen: 256
 run_dir: /content/runs/main
 stage_dir: /content/stage
 cache_dir: /content/cache
-save_every: 250                    # 2.4 GB state, ~12 min at 2.9 s/update: a lost VM costs at most ~2 CU
+save_every: 250                    # 2.57 GB state, ~12 min at 2.9 s/update: a lost VM costs at most ~2 CU
 keep: 2
 durable_sink: wandb                # states leave the VM as W&B artifacts; train refuses to start unless the probe works
 eval_every: 1000

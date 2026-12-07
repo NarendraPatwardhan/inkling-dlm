@@ -44,7 +44,7 @@ def main():
         ws.Section(name="GPU memory", is_open=True, panels=[
             lp("peak GPU memory (GB; limit 36)", ["sys/peak_mem_gb", "sys/peak_reserved_gb"])]),
         ws.Section(name="Budget and ETA", is_open=True, panels=[
-            lp("compute units: spent vs projected total (limit 200)", ["sys/cu_spent", "sys/cu_projected_total"]),
+            lp("compute units: spent vs projected total (cu_limit 235)", ["sys/cu_spent", "sys/cu_projected_total"]),
             lp("ETA (hours)", ["sys/eta_h"])]),
         ws.Section(name="Early warnings", is_open=False, panels=[
             lp("warning counts", ["warn/loss_spike", "warn/grad_spike", "warn/slow", "warn/memory"])]),

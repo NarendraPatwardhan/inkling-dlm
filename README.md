@@ -13,8 +13,15 @@ into a **block-diffusion language model** on one Colab A100 (40 GB is enough), w
 * **Data** — the exact 399,998-row BYOD selection of `Ruurd/LAD-training-1m-256` (index shipped in the package),
   25,000 updates × 16 examples.
 
-The method, its derivations and the cost model are in the companion guide (*Inkling 2 Mini: AR → diffusion on a
-Colab A100*); this repository is its implementation.
+The method, its derivations and the cost model are in the companion design guide (*Inkling 2 Mini: AR → diffusion
+on a Colab A100*), which lives outside this repository. This repository is the implementation.
+
+**Status (2026-12-07, Europe/Rome).** The first training run finished at 25,000 updates on a Colab A100 40 GB
+(W&B `gz95rmve`; held-out CE 1.441, top-1 0.676; 215.7 CU). The final checkpoint is `outputs/ckpts/step-25000`;
+`outputs/keep/step-21500` is kept permanently. The model is a working diffusion base, not yet a match for its
+parent across blocks and in style. A history of the work and the intent behind it is in
+[docs/history.md](docs/history.md). The plan for the next fine-tune, from this checkpoint, is in
+[docs/next-finetune.md](docs/next-finetune.md). Further training still needs the owner's approval.
 
 ## Layout
 
@@ -41,9 +48,11 @@ src/inkling_dlm/
   tracking.py       W&B wrapper (config + git commit, key from env/file, never printed)
   cli.py            python -m inkling_dlm {gates,train,sanity,loopcd,pipeline,data-stats}
 checks/             CPU verification suite (verify_*.py) on a tiny random Inkling
-notebooks/          inkling_dlm_a100.ipynb: gates first, then (approved) training, then sanity
+notebooks/          inkling_dlm_a100.ipynb: gates, then (approved) training, then sanity; keep.ipynb: long out-of-domain prompts (not yet run)
 scripts/            colab_ctl.py: detached GPU jobs on Colab from a shell
 docs/RUNBOOK.md     A100 runbook
+docs/history.md     intent and work so far, through the finished 25,000-update run
+docs/next-finetune.md  audit of step-25000 and the plan for the next fine-tune
 ```
 
 ## Quick start
@@ -61,7 +70,7 @@ python -m inkling_dlm sanity --config configs/a100.yaml
 W&B is mandatory: set `WANDB_API_KEY` or put the key in a file (`wandb_key_file`, default `/content/wandb.key`).
 The key is never printed or logged. Runs go to `narendra-patwardhan-independent/inkling-dlm`.
 
-See [docs/RUNBOOK.md](docs/RUNBOOK.md) for the A100 procedure.
+See [docs/RUNBOOK.md](docs/RUNBOOK.md) for the A100 procedure, [docs/history.md](docs/history.md) for the work so far, and [docs/next-finetune.md](docs/next-finetune.md) for the next fine-tune.
 
 ## Verification status
 

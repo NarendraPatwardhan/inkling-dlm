@@ -8,15 +8,25 @@ md, code = nbf.v4.new_markdown_cell, nbf.v4.new_code_cell
 cells = [
     md("""# Inkling 2 Mini → block diffusion on one A100 (40 GB is enough)
 
-This notebook drives the `inkling_dlm` package (https://github.com/NarendraPatwardhan/inkling-dlm). One flow:
+This notebook drives the `inkling_dlm` package (https://github.com/NarendraPatwardhan/inkling-dlm). The first
+training run finished on 2026-12-07 at 25,000 updates (W&B `gz95rmve`, checkpoint `outputs/ckpts/step-25000`).
+This notebook remains the Colab procedure for gates, a resumed run, or a further fine-tune after the owner
+approves. History: `docs/history.md`. Next fine-tune: `docs/next-finetune.md`. The preferred way to drive a
+Colab VM from the box is `scripts/colab_ctl.py` (see `docs/RUNBOOK.md`).
+
+One flow:
 
 1. **Stage 1 — GPU gates** (≈ 15–25 min, a few CU): load (experts kept packed NVFP4/MXFP8), dispatch (Unsloth's
    packed-expert decode == transformers' dequantisation, bitwise; packed grouped GEMM vs the eager loop), LoRA-off
    logit equivalence, read-only cache, gradient flow, gradients through the cache under checkpointing, memory and
-   speed with the **projected compute-unit cost**. Any failure — including a projection above 200 CU — stops here.
-2. **Stage 2 — training** (25,000 updates). Runs **only** when `TRAIN_APPROVED = True` (the owner's approval).
-   Detached; checkpoints every 500 updates to Drive; re-running the notebook resumes.
-3. **Stage 3 — sanity checks** (held-out masked CE, copy test, code samples, LoopCD sweep) and **stop the runtime**.
+   speed with the **projected compute-unit cost**. Any failure — including a projection above 200 CU (the gates
+   config's `cu_limit`) — stops here. The completed main run cost 215.7 CU; `configs/a100.yaml` uses `cu_limit` 235.
+2. **Stage 2 — training** (25,000 updates in `configs/a100.yaml`). Runs **only** when `TRAIN_APPROVED = True`.
+   Detached; a full resumable state is saved every 250 updates and uploaded as a W&B artifact (`durable_sink:
+   wandb`). There is no Google Drive mount (its consent click is not available on a detached VM). On a fresh VM,
+   training resumes from `ckpt-main:latest`.
+3. **Stage 3 — sanity checks** (held-out masked CE, a copy test that does **not** measure right-context use —
+   see `docs/next-finetune.md` §2.6, code samples, LoopCD sweep) and **stop the runtime**.
 
 Everything is logged to W&B (`narendra-patwardhan-independent/inkling-dlm`). The key is read from a Colab secret
 (`WANDB_API_KEY`) or `/content/wandb.key` and is never printed. Runtime: **any A100** (40 GB or 80 GB): the routed
@@ -26,9 +36,10 @@ holds ~19 GB instead of ~52 GB."""),
 REPO = "https://github.com/NarendraPatwardhan/inkling-dlm.git"
 COMMIT = "main"                  # pin a commit SHA for the real run
 CONFIG = "configs/a100.yaml"
-TRAIN_APPROVED = False           # set True only after the owner has approved the main training run
-RUN_DIR = "/content/drive/MyDrive/inkling-dlm/runs/main"
-J = "/content/inkling-dlm\""""),
+TRAIN_APPROVED = False           # set True only after the owner has approved this training run
+RUN_DIR = "/content/runs/main"   # matches configs/a100.yaml; states also go to W&B as ckpt-main
+J = "/content/inkling-dlm"
+"""),
     code("""# Hardware: any A100 (40 GB holds the packed model, ~19 GB, plus training state)
 import subprocess
 gpu = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
@@ -49,9 +60,8 @@ from inkling_dlm.constants import UNSLOTH
 !pip install -q --no-deps {" ".join(f'"{p}"' for p in UNSLOTH)}
 !python -c "import torch, transformers, peft, triton; print(torch.__version__, transformers.__version__, peft.__version__, triton.__version__)"
 """),
-    code("""# Google Drive: checkpoints, data cache, gates.json, sanity.json
-from google.colab import drive
-drive.mount("/content/drive")
+    code("""# Run directory on the VM (states are also uploaded to W&B; no Drive mount)
+import os
 os.makedirs(RUN_DIR, exist_ok=True)
 """),
     code("""# W&B key -> /content/wandb.key (chmod 600). Never printed.
@@ -85,7 +95,7 @@ import subprocess
 log = f"{RUN_DIR}/train.log"
 cmd = f"cd {J} && nohup python -m inkling_dlm train --config {CONFIG} --approved >> {log} 2>&1 &"
 subprocess.run(["bash", "-c", cmd], env=dict(os.environ, PYTHONUNBUFFERED="1"))
-print("training launched (detached); it resumes from the newest Drive checkpoint if one exists")
+print("training launched (detached); it resumes from the newest local state, or from W&B ckpt-main:latest on a fresh VM")
 """),
     code("""# Monitor (re-run any time): last log lines and the newest checkpoint
 import glob

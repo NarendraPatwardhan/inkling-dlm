@@ -4,6 +4,12 @@ One notebook flow (`notebooks/inkling_dlm_a100.ipynb`) or the same steps from a 
 Stage 1 runs every GPU gate; stage 2 (training) needs the owner's approval; stage 3 runs the sanity checks; the
 runtime is stopped as soon as the work ends.
 
+**Status (2026-12-07, Europe/Rome).** The first main run has finished: 25,000 updates on a Colab A100 40 GB,
+W&B `gz95rmve`, final checkpoint `outputs/ckpts/step-25000`, held-out CE 1.441 / top-1 0.676, 215.7 CU.
+`outputs/keep/step-21500` is kept permanently. See [history.md](history.md). The procedure below is still how
+to run gates, resume, or start a further fine-tune after approval. The next-fine-tune plan is
+[next-finetune.md](next-finetune.md).
+
 ## 0. Before any GPU
 
 ```bash
@@ -145,7 +151,7 @@ or notebook cells 1–7. Gates, in order (`src/inkling_dlm/gates.py`):
 | G-readonly | tower states bit-identical after canvas forwards; repeat forward identical |
 | G-grad | every LoRA-B and forward-bias bank gets a finite gradient; LoRA-A too once B ≠ 0; nothing frozen gets one |
 | G-ckpt | gradients with checkpointing on equal those with it off (rel. diff < 1e-2): the read-only cache survives replay; Unsloth's message-residual recompute runs with checkpointing and only then |
-| G-mem/speed | probes every `gate_settings` entry (worst-memory update + 4 timed), keeps the fastest that fits; then the worst update + `gate_updates` training-ordered updates incl. clip + AdamW step in that setting: peak < min(36 GB, 92 % of the card) allocated and < 95 % reserved, projected training ≤ **200 CU**; reports s/update, tower tokens/s, canvas slots/s, peak allocated/reserved, and records the setting |
+| G-mem/speed | probes every `gate_settings` entry (worst-memory update + 4 timed), keeps the fastest that fits; then the worst update + `gate_updates` training-ordered updates incl. clip + AdamW step in that setting: peak < min(36 GB, 92 % of the card) allocated and < 95 % reserved, projected training ≤ **200 CU** (the gates config's `cu_limit`; the finished main run cost 215.7 CU and `configs/a100.yaml` uses `cu_limit` 235); reports s/update, tower tokens/s, canvas slots/s, peak allocated/reserved, and records the setting |
 
 Any FAIL ends the session. Training refuses to start unless `run_dir/gates.json` says `passed` (the gate-chosen
 `grad_ckpt` / `micro_blocks` / `dequant_chunk_mb` are applied automatically).
@@ -161,7 +167,7 @@ VM's `gates.json` into the main run_dir; train refuses without passed gates, so 
   the kernel's last activity, whatever runs under nohup; on 2026-12-04 the box froze at 22:31 with its keepalive and the
   A100 was reclaimed at 22:53, mid-run.
 * Durable states (`durable_sink: wandb`): a state at update 0 (uploaded, committed and downloaded back before the
-  first update; train refuses otherwise), then each state (2.4 GB: trainable tensors, AdamW, scheduler, RNG) is written
+  first update; train refuses otherwise), then each state (2.57 GB: trainable tensors, AdamW, scheduler, RNG) is written
   atomically to `/content/runs/main/state-NNNNNN/` every 250 updates (~12 min) and uploaded as the W&B artifact
   `ckpt-main` (aliases `latest`, `step-N`); older versions are deleted once a newer one is committed (W&B Free stores
   5 GB). Before the first update, train round-trips a probe artifact and refuses to start if that fails. No Drive: its
@@ -179,8 +185,10 @@ VM's `gates.json` into the main run_dir; train refuses without passed gates, so 
 
 `python -m inkling_dlm sanity --config configs/a100.yaml` — held-out masked CE (parent vs trained) at t ∈ {.1,…,.9},
 bidirectional copy test (clue vs no clue), 8 code prompts decoded by the parent (AR) and by the diffusion sampler at
-32 and 16 steps per block, with parse rates. W&B: summary, tables, a CE-vs-t line plot and a copy-test bar chart;
-`sanity.json` in the run_dir. Then `runtime.unassign()` / `colab stop`, and `colab sessions` must show none.
+32 and 16 steps per block, with parse rates. The copy test does **not** measure right-context use; an earlier claim
+that the model barely uses right context is withdrawn (see [next-finetune.md](next-finetune.md) §2.6 and
+[history.md](history.md)). W&B: summary, tables, a CE-vs-t line plot and a copy-test bar chart; `sanity.json` in the
+run_dir. Then `runtime.unassign()` / `colab stop`, and `colab sessions` must show none.
 
 ### LoopCD sweep (part of sanity; alone: `python -m inkling_dlm loopcd --config configs/a100.yaml`)
 
