@@ -19,6 +19,7 @@ import numpy as np
 import torch
 
 from . import constants as K
+from .checkpoint import guard, rename
 from .data import EncodedSet, encode_all, lad_rows, load_training_examples, prompt_text, selection_index
 
 SHARD = 1000
@@ -88,10 +89,11 @@ def _rows_out(rows, prompts, res):
 
 def write_jsonl(path, rows):
     path = Path(path)
+    guard(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".partial")
     tmp.write_text("".join(json.dumps(r) + "\n" for r in rows))
-    tmp.rename(path)
+    rename(tmp, path)
 
 
 def read_jsonl(path) -> list[dict]:

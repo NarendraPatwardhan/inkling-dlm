@@ -13,14 +13,15 @@ import json
 import time
 from pathlib import Path
 
-from .checkpoint import completed_states, load_weights
+from .checkpoint import completed_states, guard, load_weights, rename
 
 
 def _save(path: Path, d: dict):
+    guard(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".partial")
     tmp.write_text(json.dumps(d, indent=1, default=str))
-    tmp.rename(path)
+    rename(tmp, path)
 
 
 def _load(path: Path) -> dict:
