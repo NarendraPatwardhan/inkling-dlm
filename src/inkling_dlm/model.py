@@ -5,7 +5,7 @@ Both get the same LoRA + forward-bias-bank wrapping."""
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 from peft import LoraConfig, get_peft_model
@@ -14,9 +14,10 @@ from transformers.models.inkling2_loop.configuration_inkling2_loop import Inklin
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForCausalLM
 
 from . import quant, unsloth_ops
-from .patches import add_forward_bias_bank, apply_patches
+from .patches import add_forward_bias_bank, add_mask_embedding, apply_patches
 
 LORA_TARGET = r".*\.self_attn\.(q_proj|v_proj)\.linear"   # the inner nn.Linear of the clipped projections
+LORA_TARGET_K = r".*\.self_attn\.(q_proj|v_proj|k_proj)\.linear"   # with the optional k_proj adapter (cfg.lora_k_r)
 
 
 @dataclass
@@ -28,6 +29,7 @@ class Bundle:
     load_info: dict | None
     expert_source: object = None   # raw checkpoint expert tensors: safetensors path (real) or dict (tiny)
     message_ckpt: int = 0          # loop message residuals under Unsloth's checkpointed recompute
+    new: list = field(default_factory=list)   # new zero-init parameters (MASK delta, k_proj LoRA), lr cfg.lr_new
 
 
 def load_tokenizer(cfg):
@@ -64,19 +66,28 @@ def tiny_text_config(cfg, *, window: int | None = None) -> Inkling2LoopTextConfi
 def _wrap(cfg, model, tok, info, source=None) -> Bundle:
     model.requires_grad_(False)
     apply_patches()
-    lcfg = LoraConfig(r=cfg.lora_r, lora_alpha=cfg.lora_alpha, lora_dropout=0.0, bias="none",
-                      target_modules=LORA_TARGET)
+    k_r = getattr(cfg, "lora_k_r", 0)
+    if k_r:                                      # k_proj adapter at its own rank, alpha = r (scale 1), B = 0
+        lcfg = LoraConfig(r=cfg.lora_r, lora_alpha=cfg.lora_alpha, lora_dropout=0.0, bias="none",
+                          target_modules=LORA_TARGET_K, rank_pattern={"k_proj.linear": k_r},
+                          alpha_pattern={"k_proj.linear": k_r})
+    else:
+        lcfg = LoraConfig(r=cfg.lora_r, lora_alpha=cfg.lora_alpha, lora_dropout=0.0, bias="none",
+                          target_modules=LORA_TARGET)
     pm = get_peft_model(model, lcfg)
     n_msg = unsloth_ops.checkpoint_message_inputs(pm.base_model.model)
     fwd = add_forward_bias_bank(pm)
     for p in fwd:
         p.requires_grad_(True)
-    lora = [p for n, p in pm.named_parameters() if p.requires_grad and "lora_" in n]
+    new = add_mask_embedding(pm.base_model.model.model) if getattr(cfg, "mask_embed", False) else []
+    lora = [p for n, p in pm.named_parameters() if p.requires_grad and "lora_" in n and ".k_proj." not in n]
+    new += [p for n, p in pm.named_parameters() if p.requires_grad and "lora_" in n and ".k_proj." in n]
     if not lora or not fwd:
         raise RuntimeError(f"nothing to train: {len(lora)} LoRA tensors, {len(fwd)} bias banks")
     if cfg.grad_ckpt:
         pm.base_model.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    return Bundle(tok=tok, pm=pm, fwd=fwd, lora=lora, load_info=info, expert_source=source, message_ckpt=n_msg)
+    return Bundle(tok=tok, pm=pm, fwd=fwd, lora=lora, load_info=info, expert_source=source, message_ckpt=n_msg,
+                  new=new)
 
 
 TINY_MXFP8_LAST = 2      # the release keeps its last 4 of 24 layers in MXFP8; the tiny model its last 2 of 6

@@ -5,6 +5,8 @@ Line numbers refer to transformers 5.24.0 (`models/inkling2_loop/modeling_inklin
 """
 from __future__ import annotations
 
+import contextlib
+
 import torch
 import torch.nn as nn
 from transformers.cache_utils import Cache
@@ -145,3 +147,49 @@ def add_forward_bias_bank(model) -> list[nn.Parameter]:
             mod.proj_fwd = nn.Parameter(mod.proj.detach().float().clone())
             new.append(mod.proj_fwd)
     return new
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Canvas-only MASK embedding (docs/next-finetune.md §5.4): opt-in through cfg.mask_embed
+# ---------------------------------------------------------------------------------------------------------------
+_MASKED = {"slots": None}
+
+
+def _mask_hook(emb):
+    def hook(norm, args):
+        m = _MASKED["slots"]
+        if m is None:
+            return None
+        x = args[0]
+        if tuple(x.shape[:2]) != tuple(m.shape):
+            raise RuntimeError(f"MASK embedding: canvas mask {tuple(m.shape)} does not match the input {tuple(x.shape[:2])}")
+        return (x + m[..., None].to(x.dtype) * emb.mask_delta.to(x.dtype),) + tuple(args[1:])
+    return hook
+
+
+def add_mask_embedding(text_model) -> list[nn.Parameter]:
+    """A zero-initialised FP32 delta (hidden_size) added to the raw embedding, before embed_norm, of every masked
+    canvas slot. It is gated on the boolean masked-slot tensor, never on `input_ids == MASK_ID`, so a literal "MASK"
+    token in a prompt or a committed slot is never treated as masked. Outside `mask_slots` (the tower, the parent,
+    any call without a mask) the hook is inert, so the tower stays the exact parent."""
+    emb = text_model.embed_tokens
+    if getattr(emb, "mask_delta", None) is not None:
+        return []
+    emb.mask_delta = nn.Parameter(torch.zeros(emb.embedding_dim, dtype=torch.float32))
+    emb.embed_norm.register_forward_pre_hook(_mask_hook(emb))
+    return [emb.mask_delta]
+
+
+@contextlib.contextmanager
+def mask_slots(text_model, masked):
+    """Activate the MASK embedding for one canvas forward. masked: (Bc, S) bool over block slots (the anchor, canvas
+    index 0, is never masked). A no-op when masked is None or the model has no MASK embedding."""
+    if masked is None or getattr(text_model.embed_tokens, "mask_delta", None) is None:
+        yield
+        return
+    prev = _MASKED["slots"]
+    _MASKED["slots"] = torch.cat([torch.zeros_like(masked[:, :1]), masked], dim=1).bool()
+    try:
+        yield
+    finally:
+        _MASKED["slots"] = prev

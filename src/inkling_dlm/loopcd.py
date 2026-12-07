@@ -23,6 +23,7 @@ import torch
 import transformers.models.inkling2_loop.modeling_inkling2_loop as M
 
 from .constants import S
+from .patches import mask_slots
 from .tower import canvas_logits, parts
 
 MODES = ("off", "logits", "hidden")
@@ -134,13 +135,15 @@ def guide(a_final, a_ref, w):
     return a_final + w * (a_final - a_ref)
 
 
-def guided_logits(peft_model, view, canvas_ids, spec: Spec | None = None, adapters=True):
-    """(B, S, V) softcapped logits for every block slot under `spec`. Off at full depth is `canvas_logits`."""
+def guided_logits(peft_model, view, canvas_ids, spec: Spec | None = None, adapters=True, masked=None):
+    """(B, S, V) softcapped logits for every block slot under `spec`. Off at full depth is `canvas_logits`.
+    masked: (B, S) bool of masked slots, for the optional canvas-only MASK embedding (ignored without one)."""
     lm, text = parts(peft_model)
     spec = spec or Spec()
     if spec.plain(text.config.loop_num_passes):
-        return canvas_logits(peft_model, view, canvas_ids, adapters=adapters)
-    with contextlib.nullcontext() if adapters else peft_model.disable_adapter():
+        return canvas_logits(peft_model, view, canvas_ids, adapters=adapters, masked=masked)
+    with contextlib.nullcontext() if adapters else peft_model.disable_adapter(), \
+            mask_slots(text, masked if adapters else None):
         h1, hr, ctx = core_states(text, view, canvas_ids, spec.passes)
         if spec.mode == "off":
             return coda_logits(lm, text, view, hr, ctx)
